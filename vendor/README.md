@@ -2,9 +2,9 @@
 
 `nw-analytics-protocol`, `nw-analytics-sdk` and `nw-service-protocol` contain the
 library sources needed to build this daemon without a NeuroWatch checkout. They are
-copies of NeuroWatch's crates of the same names at NeuroWatch v0.1.11:
-commit `be042cddc95c0e3c17d96550c1c51017835d5609`
-(https://github.com/ttheekw/Neurowatch/tree/be042cddc95c0e3c17d96550c1c51017835d5609/crates).
+copies of NeuroWatch's crates of the same names at NeuroWatch v0.2.1:
+commit `560bab9e7b4691f94491fba91277e55dcfe4368e`
+(https://github.com/ttheekw/Neurowatch/tree/560bab9e7b4691f94491fba91277e55dcfe4368e/crates).
 They use NeuroWatch's Apache-2.0 license.
 
 Only each crate's `Cargo.toml`, library `src/` files and the files those sources embed
