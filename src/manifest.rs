@@ -117,7 +117,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                 "type": "array", "x-nw-widget": "nw:classes", "uniqueItems": true,
                 "maxItems": classes.len().max(1),
                 "title": "Detect",
-                "description": "What to look for, and how sure the detector must be of each. Each one is its own event, alert and recording trigger.",
+                "description": "What to look for, and how sure the detector must be of each. Each one is its own event; the ones under Alerts for also raise alerts.",
                 // Only what a new camera chooses: every other per-class rule
                 // takes its own field's default.
                 "default": defaults
