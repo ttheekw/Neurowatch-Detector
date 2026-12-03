@@ -102,7 +102,7 @@ made by this repository's release workflow for a version tag.
 The daemon listens locally by default and is found in NeuroWatch's **Plugins → Add Plugin →
 Local**; no address needs entering. Approve it (check the key fingerprint it prints) and bind
 cameras there. Local discovery does not bypass the app's approval or camera-binding controls.
-It runs beside the included motion plugin, each with its own socket. No network port is opened
+It runs beside NeuroWatch Motion, a separate plugin too, each with its own socket. No network port is opened
 by the installers.
 
 ### Remote mode (optional)
@@ -189,7 +189,7 @@ socket directories are private (0700), sockets and secret files owner-only (0600
 local named pipes and DPAPI-protected keys. QUIC binds its TLS certificate to the same plugin key.
 The host must approve that key and permissions before sending media or credentials.
 
-An external daemon is never killed by the recorder. Up to 1024 camera bindings may be attached
+The recorder never starts or stops the daemon. Up to 1024 camera bindings may be attached
 per session, subject to actual CPU/decoder capacity; callbacks and media are bounded.
 
 ## Access codes
