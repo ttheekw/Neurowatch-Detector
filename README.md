@@ -369,9 +369,10 @@ Release with a signed `SHA256SUMS` ([Check a download](#check-a-download)) and t
 names the download table links to. Before publishing, it checks that signature with NeuroWatch's
 own verifier (`crates/nw-release-verify` at the commit in `neurowatch.ref`), the check one-click
 setup makes, so a change in cosign or its bundle format stops the release instead of users'
-installs. While the pinned commit has no such crate, the check is skipped with a notice on the
-run's page. It is skipped the same way for a pre-release: one-click setup installs only stable
-releases, so the verifier accepts only `vMAJOR.MINOR.PATCH` tags. A manual run signs nothing, so
+installs. If `neurowatch.ref` is moved to a NeuroWatch commit without that crate (an older
+one), the check is skipped with a notice on the run's page. It is skipped the same way for a
+pre-release: one-click setup installs only stable releases, so the verifier accepts only
+`vMAJOR.MINOR.PATCH` tags. A manual run signs nothing, so
 it doesn't make this check. A tag with a suffix (`v0.2.0-rc.1`) is published as a
 pre-release. The containers are pulled by digest (the `digest` beside each image in the
 workflow): refresh a tag and its digest together. The pinned NeuroWatch revision is public;
