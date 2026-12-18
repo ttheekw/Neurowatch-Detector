@@ -53,8 +53,9 @@ jobs:
             echo "::error::Tag $tag does not match Cargo.toml version $cargo_version"; exit 1;
           }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      # The pinned NeuroWatch revision supplying the Linux GStreamer build.
-      # Analytics library sources are included in this repository.
+      # The pinned NeuroWatch revision supplying the Linux GStreamer build and
+      # the verifier the publish job checks the signature with. Analytics
+      # library sources are included in this repository.
       - id: neurowatch
         run: echo "ref=$(tr -d '[:space:]' < neurowatch.ref)" >> "$GITHUB_OUTPUT"
 
@@ -239,6 +240,46 @@ jobs:
           set -euo pipefail
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
           test -s SHA256SUMS.sigstore.json
+      # Check the signed SHA256SUMS as NeuroWatch's one-click setup does, with
+      # NeuroWatch's own verifier (crates/nw-release-verify) from the commit in
+      # neurowatch.ref, so a change in cosign or its bundle format stops this
+      # release here instead of failing users' installs. One-click setup
+      # installs only stable releases, so the verifier accepts only
+      # vMAJOR.MINOR.PATCH tags: a pre-release (a tag with a suffix, such as
+      # v0.2.3-rc.1) is not checked, with a notice on the run's page, and is
+      # published as before. Until neurowatch.ref names a NeuroWatch commit
+      # that has the verifier, the check is skipped with a notice too; once it
+      # does, the check runs and a failure publishes nothing.
+      - name: Check out NeuroWatch for its release verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ttheekw/Neurowatch
+          ref: ${{ needs.version.outputs.neurowatch-ref }}
+          path: Neurowatch
+          # This job's token can write releases: keep it out of the checkout.
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Check the signed SHA256SUMS with NeuroWatch's verifier
+        working-directory: Neurowatch
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          NEUROWATCH_REF: ${{ needs.version.outputs.neurowatch-ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice title=Signature check skipped::$RELEASE_TAG is a pre-release. NeuroWatch's one-click setup installs only stable releases, and its verifier accepts only vMAJOR.MINOR.PATCH tags, so this release's signed SHA256SUMS is not checked with it."
+            exit 0
+          fi
+          if [[ ! -f crates/nw-release-verify/Cargo.toml ]]; then
+            echo "::notice title=Signature check skipped::NeuroWatch $NEUROWATCH_REF (neurowatch.ref) has no crates/nw-release-verify. Move neurowatch.ref to a NeuroWatch commit that has it to check the signed SHA256SUMS before publishing."
+            exit 0
+          fi
+          cargo run --locked -p nw-release-verify -- \
+            --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
+            "$GITHUB_WORKSPACE/dist/release/SHA256SUMS" \
+            "$GITHUB_WORKSPACE/dist/release/SHA256SUMS.sigstore.json"
       - name: Create the release and upload the packages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -254,7 +295,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "NeuroWatch Detect $RELEASE_TAG" \
-            --notes "The object detection plugin for NeuroWatch: people, vehicles and animals as events, boxes and counts. Install it beside NeuroWatch (or on another computer) and add it in Plugins. Installation: https://github.com/$GITHUB_REPOSITORY#download" \
+            --notes "The object detection plugin for NeuroWatch: each person, vehicle, animal or other object of the classes you choose becomes a NeuroWatch event, with a labelled box around it on the live wall. Install it beside NeuroWatch (or on another computer) and add it in Plugins. Installation: https://github.com/$GITHUB_REPOSITORY#download" \
             --generate-notes \
             "${prerelease[@]}" \
             dist/release/*

@@ -7,14 +7,22 @@ The object detection plugin for [NeuroWatch](https://github.com/ttheekw/Neurowat
 the objects its model knows (the built-in model's 80 everyday classes: people, cars, dogs, bags and
 more) in your cameras' video, and you choose which to report. Each object it finds of a class
 you choose is its own NeuroWatch event, with a labelled box around each object on the live wall.
-Events work like any other: the Events tab, alerts, event-based recording, and Home Assistant through NeuroWatch's
-MQTT settings.
+Events work like any other: the Events tab, alerts, event-based recording, and Home Assistant
+through NeuroWatch's MQTT settings.
 
 NeuroWatch sends it the cameras' compressed H.264/H.265 video (or pictures the recorder already
 decodes for a screen); the plugin decodes and analyses the video itself, on the CPU, with a small
 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) model (Apache-2.0) built in. There is no
 native AI runtime to install: inference runs on [tract](https://github.com/sonos/tract), a
 pure-Rust ONNX runtime. Apache-2.0, like NeuroWatch.
+
+NeuroWatch's packages don't include this plugin. In NeuroWatch versions with one-click setup, an
+administrator installs it from NeuroWatch's **Plugins** page with one click: see
+[Install from NeuroWatch](#install-from-neurowatch-one-click). Otherwise install it from the
+[downloads](#download) below, then add it in NeuroWatch under **Plugins → Add Plugin → Local** and
+approve its key. Either way it runs in **local mode**, with no daemon command or socket to
+configure (one-click setup and the installers start it for you);
+[remote mode](#remote-mode-optional) and [access codes](#access-codes) are optional.
 
 ### Why a separate program
 
@@ -30,11 +38,32 @@ often changed part. So NeuroWatch keeps detection out of the recording process:
 - **Run it somewhere else.** It can run on another computer, connected over encrypted QUIC or
   TLS, so a busy recorder does not have to do the detection.
 
+## Install from NeuroWatch (one click)
+
+In NeuroWatch versions with one-click setup:
+
+1. In NeuroWatch, open **Plugins** (administrators only).
+2. On **NeuroWatch Detect**'s card, click **Install and Enable**.
+
+NeuroWatch downloads the latest release from this repository, checks it against the release's
+signed `SHA256SUMS` (the checks in [Check a download](#check-a-download)), installs it for your
+account and starts it, then adds and approves it. It is approved only when every check passes.
+Then bind cameras on the plugin's page and choose, per camera, which classes to report.
+
+If you already installed Detect by hand, the card offers **Enable** instead, which adds and
+approves that copy. For a copy NeuroWatch installed, the card also offers **Check for Update**,
+**Update**, **Reinstall** and **Uninstall**; a copy installed by hand is updated and removed the
+way it was installed.
+
+Installing by hand and adding with **Plugins → Add Plugin → Local** still works, as do
+[remote mode](#remote-mode-optional) and [checking a download](#check-a-download) yourself.
+
 ## Download
 
-The [release workflow](.github/workflows/release.yml) builds packages with their own GStreamer
-and FFmpeg decoders. Each link below downloads that file from the latest release; to build it
-yourself instead, see [Run from source](#run-from-source).
+To install by hand (or with a NeuroWatch version without one-click setup), download the package
+for your system. The [release workflow](.github/workflows/release.yml) builds packages with
+their own GStreamer and FFmpeg decoders. Each link below downloads that file from the latest
+release; to build it yourself instead, see [Run from source](#run-from-source).
 
 | System | Download |
 |---|---|
@@ -95,15 +124,16 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 ```
 
 The first command shows the file is the one the release lists; the second that the list was
-made by this repository's release workflow for a version tag.
+made by this repository's release workflow for a version tag. NeuroWatch's one-click setup makes
+both checks itself, offline, before it installs anything.
 
 ### Local mode (default)
 
 The daemon listens locally by default and is found in NeuroWatch's **Plugins → Add Plugin →
 Local**; no address needs entering. Approve it (check the key fingerprint it prints) and bind
-cameras there. Local discovery does not bypass the app's approval or camera-binding controls.
-It runs beside NeuroWatch Motion, a separate plugin too, each with its own socket. No network port is opened
-by the installers.
+cameras there; one-click setup adds and approves it for you. Local discovery does not bypass the
+app's approval or camera-binding controls. It runs beside NeuroWatch Motion, a separate plugin
+too, each with its own socket. No network port is opened by the installers.
 
 ### Remote mode (optional)
 
@@ -189,7 +219,9 @@ socket directories are private (0700), sockets and secret files owner-only (0600
 local named pipes and DPAPI-protected keys. QUIC binds its TLS certificate to the same plugin key.
 The host must approve that key and permissions before sending media or credentials.
 
-The recorder never starts or stops the daemon. Up to 1024 camera bindings may be attached
+A copy you install yourself is started by its installer (or by you), not by the recorder;
+NeuroWatch starts, updates and removes only a copy it installed itself with
+[one-click setup](#install-from-neurowatch-one-click). Up to 1024 camera bindings may be attached
 per session, subject to actual CPU/decoder capacity; callbacks and media are bounded.
 
 ## Access codes
@@ -317,7 +349,8 @@ cargo run --release --example detect_image -- /path/to/picture.jpg
 
 1. Set the new version in `Cargo.toml` and run `cargo build` (updates `Cargo.lock`).
 2. Pin `neurowatch.ref` to a public NeuroWatch commit containing the GStreamer build
-   (`scripts/build_release_gstreamer.sh`). Analytics libraries come from this repo's `vendor/`.
+   (`scripts/build_release_gstreamer.sh`) and, for the signature check below, the release
+   verifier (`crates/nw-release-verify`). Analytics libraries come from this repo's `vendor/`.
 3. Push, wait for CI, then tag: `git tag v0.2.0 && git push origin v0.2.0`.
 
 Pushing `main` or opening a pull request runs source checks and tests. Downloadable executables,
@@ -333,7 +366,13 @@ The [Release workflow](.github/workflows/release.yml) builds the Windows install
 packages (x86_64 and arm64), installs each one in clean Ubuntu, Debian, Fedora and Arch
 containers, runs `--check`, serves with an access code, and only then publishes the GitHub
 Release with a signed `SHA256SUMS` ([Check a download](#check-a-download)) and the version-free
-names the download table links to. A tag with a suffix (`v0.2.0-rc.1`) is published as a
+names the download table links to. Before publishing, it checks that signature with NeuroWatch's
+own verifier (`crates/nw-release-verify` at the commit in `neurowatch.ref`), the check one-click
+setup makes, so a change in cosign or its bundle format stops the release instead of users'
+installs. While the pinned commit has no such crate, the check is skipped with a notice on the
+run's page. It is skipped the same way for a pre-release: one-click setup installs only stable
+releases, so the verifier accepts only `vMAJOR.MINOR.PATCH` tags. A manual run signs nothing, so
+it doesn't make this check. A tag with a suffix (`v0.2.0-rc.1`) is published as a
 pre-release. The containers are pulled by digest (the `digest` beside each image in the
 workflow): refresh a tag and its digest together. The pinned NeuroWatch revision is public;
 no cross-repository token is required.
