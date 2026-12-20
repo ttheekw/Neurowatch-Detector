@@ -1,10 +1,18 @@
-"""Static checks of the release workflow; nothing is run."""
+"""Checks of the release workflow. Only the signature check's shell script is
+run, with a stand-in cargo; nothing else is."""
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 RELEASE = (WORKFLOWS / "release.yml").read_text()
+NEUROWATCH_CHECKOUT = "Check out NeuroWatch for its release verifier"
+VERIFY = "Check the signed SHA256SUMS with NeuroWatch's verifier"
+UPLOAD = "Create the release and upload the packages"
 
 
 def job(name):
@@ -12,6 +20,24 @@ def job(name):
     start = RELEASE.index(f"\n  {name}:\n")
     following = re.search(r"\n  [\w-]+:\n", RELEASE[start + 1:])
     return RELEASE[start:start + 1 + following.start()] if following else RELEASE[start:]
+
+
+def step(job_text, name):
+    """The text of one named step of a job: up to the next step (or the job's end)."""
+    start = job_text.index(f"\n      - name: {name}\n")
+    following = job_text.find("\n      - ", start + 1)
+    return job_text[start:following] if following != -1 else job_text[start:]
+
+
+def run_script(step_text):
+    """A step's `run: |` block, unindented."""
+    lines = step_text.split("\n")
+    body = []
+    for line in lines[lines.index("        run: |") + 1:]:
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        body.append(line[10:])
+    return "\n".join(body).strip() + "\n"
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
@@ -39,6 +65,119 @@ class ReleaseWorkflowTests(unittest.TestCase):
         upload = publish.index("gh release create")
         self.assertLess(sums, sign)
         self.assertLess(sign, upload)
+
+    def test_the_signature_is_checked_with_the_pinned_neurowatchs_verifier_before_upload(self):
+        publish = job("publish")
+        sign = publish.index("cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS")
+        checkout = publish.index(f"- name: {NEUROWATCH_CHECKOUT}\n")
+        verify = publish.index(f"- name: {VERIFY}\n")
+        upload = publish.index(f"- name: {UPLOAD}\n")
+        self.assertLess(sign, checkout)
+        self.assertLess(checkout, verify)
+        self.assertLess(verify, upload)
+        self.assertLess(verify, publish.index("gh release upload"))
+        self.assertLess(verify, publish.index("gh release create"))
+
+        # NeuroWatch at the commit in neurowatch.ref, the one the Linux
+        # packages' GStreamer comes from.
+        self.assertIn("ref=$(tr -d '[:space:]' < neurowatch.ref)", job("version"))
+        nw = step(publish, NEUROWATCH_CHECKOUT)
+        self.assertIn("uses: actions/checkout@", nw)
+        self.assertIn("repository: ttheekw/Neurowatch\n", nw)
+        self.assertIn("ref: ${{ needs.version.outputs.neurowatch-ref }}\n", nw)
+        self.assertIn("path: Neurowatch\n", nw)
+        # The job's token can write releases; it must not be left in the checkout.
+        self.assertIn("persist-credentials: false", nw)
+
+        check = step(publish, VERIFY)
+        self.assertIn("working-directory: Neurowatch\n", check)
+        self.assertIn("RELEASE_TAG: ${{ needs.version.outputs.tag }}\n", check)
+        self.assertNotIn("GH_TOKEN", check)
+        self.assertNotIn("secrets.", check)
+        script = run_script(check)
+        # Values come in through env, never pasted into the script.
+        self.assertNotIn("${{", script)
+        self.assertLess(script.index("if [[ ! -f crates/nw-release-verify/Cargo.toml ]]"),
+                        script.index("cargo run --locked -p nw-release-verify"))
+        self.assertLess(script.index('if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]'),
+                        script.index("cargo run --locked -p nw-release-verify"))
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_the_signature_check_is_skipped_until_the_pinned_neurowatch_has_the_verifier(self):
+        script = run_script(step(job("publish"), VERIFY))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            calls = tmp / "cargo-calls"
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            cargo = bin_dir / "cargo"
+            cargo.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$CARGO_CALLS"\n')
+            cargo.chmod(0o755)
+            neurowatch = tmp / "Neurowatch"
+            neurowatch.mkdir()
+            env = dict(os.environ,
+                       PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                       CARGO_CALLS=str(calls),
+                       GITHUB_REPOSITORY="ttheekw/Neurowatch-Detector",
+                       GITHUB_WORKSPACE=str(tmp),
+                       RELEASE_TAG="v1.2.3",
+                       NEUROWATCH_REF="0" * 40)
+
+            def run():
+                return subprocess.run(["bash", "-c", script], cwd=neurowatch, env=env,
+                                      capture_output=True, text=True)
+
+            skipped = run()
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            self.assertIn("::notice", skipped.stdout)
+            self.assertIn("0" * 40, skipped.stdout)
+            self.assertFalse(calls.exists(), "cargo ran without the verifier")
+
+            crate = neurowatch / "crates/nw-release-verify"
+            crate.mkdir(parents=True)
+            (crate / "Cargo.toml").write_text("")
+            checked = run()
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertNotIn("::notice", checked.stdout)
+            self.assertEqual(calls.read_text().splitlines(), [
+                "run", "--locked", "-p", "nw-release-verify", "--",
+                "--repository", "ttheekw/Neurowatch-Detector", "--tag", "v1.2.3",
+                f"{tmp}/dist/release/SHA256SUMS",
+                f"{tmp}/dist/release/SHA256SUMS.sigstore.json",
+            ])
+
+            # A signature the verifier refuses fails the step, so nothing is published.
+            cargo.write_text("#!/bin/sh\nexit 1\n")
+            self.assertNotEqual(run().returncode, 0)
+
+            # A pre-release is not checked (the verifier accepts only
+            # vMAJOR.MINOR.PATCH; one-click setup installs only stable
+            # releases) and is still published, even with the verifier present.
+            calls.unlink()
+            cargo.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$CARGO_CALLS"\nexit 1\n')
+            for tag in ("v0.2.3-rc.1", "v1.2.3-beta"):
+                env["RELEASE_TAG"] = tag
+                pre = run()
+                self.assertEqual(pre.returncode, 0, pre.stderr)
+                self.assertIn("::notice", pre.stdout)
+                self.assertIn(f"{tag} is a pre-release", pre.stdout)
+                self.assertIn("vMAJOR.MINOR.PATCH", pre.stdout)
+                self.assertFalse(calls.exists(), f"cargo ran for pre-release {tag}")
+
+            # Without the verifier too, a pre-release gets the pre-release notice.
+            shutil.rmtree(neurowatch / "crates")
+            pre = run()
+            self.assertEqual(pre.returncode, 0, pre.stderr)
+            self.assertIn("is a pre-release", pre.stdout)
+            self.assertFalse(calls.exists(), "cargo ran for a pre-release")
+
+    def test_the_release_notes_promise_events_and_boxes_not_counts(self):
+        # Detect reports each object as an event and draws its box; it counts nothing.
+        notes = re.search(r'--notes "([^"]*)"', step(job("publish"), UPLOAD))
+        self.assertIsNotNone(notes)
+        self.assertNotRegex(notes.group(1).lower(), r"\bcount")
+        self.assertIn("event", notes.group(1))
+        self.assertIn("box", notes.group(1))
 
     def test_the_clean_distributions_are_pulled_by_digest(self):
         install = job("install-linux")
