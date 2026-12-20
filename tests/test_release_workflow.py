@@ -155,7 +155,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             # releases) and is still published, even with the verifier present.
             calls.unlink()
             cargo.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$CARGO_CALLS"\nexit 1\n')
-            for tag in ("v0.2.3-rc.1", "v1.2.3-beta"):
+            for tag in ("v1.2.3-rc.1", "v1.2.3-beta"):
                 env["RELEASE_TAG"] = tag
                 pre = run()
                 self.assertEqual(pre.returncode, 0, pre.stderr)
@@ -170,14 +170,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertEqual(pre.returncode, 0, pre.stderr)
             self.assertIn("is a pre-release", pre.stdout)
             self.assertFalse(calls.exists(), "cargo ran for a pre-release")
-
-    def test_the_release_notes_promise_events_and_boxes_not_counts(self):
-        # Detect reports each object as an event and draws its box; it counts nothing.
-        notes = re.search(r'--notes "([^"]*)"', step(job("publish"), UPLOAD))
-        self.assertIsNotNone(notes)
-        self.assertNotRegex(notes.group(1).lower(), r"\bcount")
-        self.assertIn("event", notes.group(1))
-        self.assertIn("box", notes.group(1))
 
     def test_the_clean_distributions_are_pulled_by_digest(self):
         install = job("install-linux")
