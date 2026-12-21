@@ -6,6 +6,7 @@ use crate::activity::{Action, Activity};
 use crate::decoding::{self, RunningFailures};
 use crate::detector::{self, Model};
 use crate::drawing;
+use crate::engine::{self, InferenceTimes};
 use crate::manifest::{OBJECTS, ZONES};
 use crate::objects::Objects;
 use crate::scaling::{self, GpuScale, Scaler};
@@ -121,6 +122,8 @@ impl Worker {
         events: Arc<AtomicU64>,
         out: Arc<dyn Sender>,
     ) -> std::io::Result<Self> {
+        // The process's model, there from the start; the camera's own choice
+        // of device and threads is made on its thread, where it may take a moment.
         let model = detector::shared().map_err(std::io::Error::other)?;
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let lost = Arc::new(AtomicBool::new(false));
@@ -130,6 +133,7 @@ impl Worker {
                 .name(format!("detect-{camera}"))
                 .spawn(move || {
                     let mut run = Run::new(binding, settings, model, events, out);
+                    run.choose_model(false);
                     run.serve(&rx, &lost);
                     run.finish_activity();
                 })?
@@ -270,7 +274,9 @@ pub fn hardware_decoders() -> Vec<&'static str> {
         "qsvh264dec",
         "qsvh265dec",
         "v4l2slh264dec",
+        "v4l2slh265dec",
         "v4l2h264dec",
+        "v4l2h265dec",
         "d3d11h264dec",
         "d3d12h264dec",
     ]
@@ -584,6 +590,10 @@ struct Run {
     meter: Instant,
     fps: f32,
     reported: Instant,
+    /// How long detection took on the last pictures, for the status.
+    times: InferenceTimes,
+    /// The device they were taken on.
+    timed_on: engine::Device,
 }
 
 impl Run {
@@ -633,6 +643,8 @@ impl Run {
             meter: now,
             fps: 0.0,
             reported: now - STATUS_EVERY,
+            times: InferenceTimes::default(),
+            timed_on: engine::Device::Cpu,
         }
     }
 
@@ -695,6 +707,7 @@ impl Run {
                 let decoder_changed = settings.decoder != self.settings.decoder;
                 let rate_changed = settings.analysis_fps != self.settings.analysis_fps;
                 self.settings = settings;
+                self.choose_model(true);
                 if rate_changed {
                     self.restart();
                 }
@@ -717,6 +730,18 @@ impl Run {
                 self.reset_detection();
             }
         }
+    }
+
+    /// Run the model as the settings ask. `again`: they were just saved, so
+    /// an accelerator that failed is tried again.
+    fn choose_model(&mut self, again: bool) {
+        match detector::for_camera(&self.settings, again) {
+            Ok(model) => self.model = model,
+            Err(error) => {
+                tracing::warn!(binding = self.binding, %error, "The model stays as it was running")
+            }
+        }
+        self.times.clear();
     }
 
     fn source(&mut self) {
@@ -805,9 +830,16 @@ impl Run {
                 );
                 return;
             };
+            let board_note = decoding::h265_board_note(
+                self.settings.decoder,
+                format.codec,
+                &pick,
+                &self.failed_decoders,
+                decoding::board(),
+            );
             self.decoder_note = match (self.gave_up, pick.note) {
                 (Some(element), _) => Some(decoding::gave_up_note(element, !pick.hardware)),
-                (None, note) => note,
+                (None, note) => board_note.or(note),
             };
             let gpu = if pick.hardware {
                 scaling::plan(
@@ -991,15 +1023,19 @@ impl Run {
         self.picture_seq = seq;
         self.frames += 1;
         self.measured += 1;
-        self.detail = if self.raw_layout.is_none() {
-            let notes: Vec<&str> = [&self.decoder_note, &self.scaler_note]
-                .into_iter()
-                .filter_map(|note| note.as_deref())
-                .collect();
-            (!notes.is_empty()).then(|| notes.join("; "))
+        // Why the model is not on the accelerator asked for, whoever decodes.
+        let engine_note = self.model.engine().fallback.map(|fallback| fallback.why);
+        let decoding_notes = if self.raw_layout.is_none() {
+            vec![&self.decoder_note, &self.scaler_note]
         } else {
-            None
+            vec![]
         };
+        let notes: Vec<&str> = decoding_notes
+            .into_iter()
+            .chain([&engine_note])
+            .filter_map(|note| note.as_deref())
+            .collect();
+        self.detail = (!notes.is_empty()).then(|| notes.join("; "));
         if self.moving {
             self.state = BindingState::Settling;
             self.clear_layer(OBJECTS);
@@ -1016,9 +1052,18 @@ impl Run {
         }
         self.last_ms = Some(now_ms);
         let thresholds = self.settings.thresholds(&self.model.classes);
+        let started = Instant::now();
         let found = self
             .model
             .detect_classes(&pixels, width, height, &thresholds);
+        let device = self.model.engine().device;
+        if self.timed_on != device {
+            // Loaded, or given up: another device's times say nothing.
+            self.timed_on = device;
+            self.times.clear();
+        } else if found.is_ok() {
+            self.times.add(started.elapsed());
+        }
         self.detected(now_ms, found);
     }
 
@@ -1162,9 +1207,13 @@ impl Run {
         if self.decoder.is_none() && self.state == BindingState::Running {
             self.state = BindingState::Waiting;
         }
+        // Where the model runs and how fast, between the decoder and the
+        // scaling words (the apps read the scaling words from the end).
+        let inference = self.model.engine().words(self.times.average());
         let decoder = if self.raw_layout.is_some() {
-            Some(scaling::status_line(
+            Some(engine::status_line(
                 "NeuroWatch's pictures (no decoding here)",
+                &inference,
                 false,
             ))
         } else {
@@ -1172,8 +1221,9 @@ impl Run {
                 .as_ref()
                 .and_then(|d| d.name.lock().ok().and_then(|name| name.clone()))
                 .map(|name| {
-                    scaling::status_line(
+                    engine::status_line(
                         &decoding::status_text(&name, self.decoder_note.as_deref()),
+                        &inference,
                         self.current_scaler.is_some(),
                     )
                 })

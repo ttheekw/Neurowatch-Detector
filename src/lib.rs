@@ -18,6 +18,7 @@ pub mod classes;
 pub mod decoding;
 pub mod detector;
 pub mod drawing;
+pub mod engine;
 pub mod gstreamer_runtime;
 pub mod manifest;
 pub mod memory;

@@ -211,6 +211,52 @@ pub fn pick(
     })
 }
 
+/// This board's name as Linux gives it on ARM boards (`Raspberry Pi 5 Model B
+/// Rev 1.0`); None elsewhere.
+pub fn board() -> Option<&'static str> {
+    static BOARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOARD
+        .get_or_init(|| {
+            let name = std::fs::read_to_string("/proc/device-tree/model").ok()?;
+            let name = name.trim_matches(['\0', ' ', '\n']).to_owned();
+            (!name.is_empty()).then_some(name)
+        })
+        .as_deref()
+}
+
+/// Whether `board` is a Raspberry Pi with an H.265 decoder (4 and 5, their
+/// keyboard and Compute Module versions; a Pi 3 has none).
+fn pi_with_h265(board: &str) -> bool {
+    board.strip_prefix("Raspberry Pi ").is_some_and(|model| {
+        let model = model.strip_prefix("Compute Module ").unwrap_or(model);
+        model.starts_with(['4', '5'])
+    })
+}
+
+/// What to tell the user when H.265 is decoded on the CPU of a Raspberry Pi
+/// that has a decoder for it: GStreamer's element for that one
+/// (`v4l2slh265dec`) is not in this package. Nothing when the CPU was chosen,
+/// or when the element is there and failed (its own note says so).
+pub fn h265_board_note(
+    choice: DecoderChoice,
+    codec: Codec,
+    pick: &Pick,
+    failed: &[&'static str],
+    board: Option<&str>,
+) -> Option<String> {
+    let asked = matches!(choice, DecoderChoice::Auto | DecoderChoice::V4l2);
+    let tried = DecoderChoice::V4l2
+        .elements(codec)
+        .iter()
+        .any(|element| failed.contains(element));
+    let applies = matches!(codec, Codec::H265) && !pick.hardware && asked && !tried;
+    (applies && board.is_some_and(pi_with_h265)).then(|| {
+        "on the CPU: this Raspberry Pi's H.265 decoder is not supported yet. \
+         Set the camera's stream to H.264 to use less of the processor"
+            .to_owned()
+    })
+}
+
 /// GStreamer's `va` plugin leaks DMA-BUF descriptors before 1.24.6, as NeuroWatch
 /// itself refuses it (`pipeline/hwaccel.rs`); a leak here ends in a dead process
 /// hours later. An unknown version counts as unsafe, as it does there.
@@ -339,6 +385,52 @@ mod tests {
         assert_eq!(next.element, "vaapih264dec");
         let qsv = pick(DecoderChoice::Qsv, Codec::H264, &["qsvh264dec"], None, &all).unwrap();
         assert_eq!(qsv.element, "msdkh264dec");
+    }
+
+    #[test]
+    fn a_pi_decoding_h265_on_the_cpu_says_so_even_on_automatic() {
+        let only_h264 = |e: &str| matches!(e, "v4l2h264dec" | "avdec_h264" | "avdec_h265");
+        let note = |choice, codec, board| {
+            let chosen = pick(choice, codec, &[], None, &only_h264).unwrap();
+            h265_board_note(choice, codec, &chosen, &[], board)
+        };
+        let pi = Some("Raspberry Pi 4 Model B Rev 1.4");
+        let said = note(DecoderChoice::Auto, Codec::H265, pi).expect("a note");
+        assert!(status_text("avdec_h265", Some(&said))
+            .starts_with("CPU (software): this Raspberry Pi's H.265 decoder is not supported yet"));
+        assert!(said.contains("H.264"), "what to do about it");
+        assert!(note(DecoderChoice::V4l2, Codec::H265, pi).is_some());
+        for board in [
+            "Raspberry Pi 5 Model B Rev 1.0",
+            "Raspberry Pi 400 Rev 1.0",
+            "Raspberry Pi 500 Rev 1.0",
+            "Raspberry Pi Compute Module 4 Rev 1.1",
+        ] {
+            assert!(
+                note(DecoderChoice::Auto, Codec::H265, Some(board)).is_some(),
+                "{board}"
+            );
+        }
+        // Nothing lost, or nothing to say it about.
+        assert_eq!(note(DecoderChoice::Software, Codec::H265, pi), None);
+        assert_eq!(note(DecoderChoice::Auto, Codec::H264, pi), None);
+        assert_eq!(note(DecoderChoice::Auto, Codec::H265, None), None);
+        for board in ["Raspberry Pi 3 Model B Plus Rev 1.3", "NVIDIA Jetson Orin"] {
+            assert_eq!(note(DecoderChoice::Auto, Codec::H265, Some(board)), None);
+        }
+        // With the element there it is used; when it fails, that is the news.
+        let chosen = pick(DecoderChoice::V4l2, Codec::H265, &[], None, &all).unwrap();
+        assert!(chosen.hardware);
+        assert_eq!(
+            h265_board_note(DecoderChoice::V4l2, Codec::H265, &chosen, &[], pi),
+            None
+        );
+        let failed = ["v4l2slh265dec", "v4l2h265dec"];
+        let chosen = pick(DecoderChoice::V4l2, Codec::H265, &failed, None, &all).unwrap();
+        assert_eq!(
+            h265_board_note(DecoderChoice::V4l2, Codec::H265, &chosen, &failed, pi),
+            None
+        );
     }
 
     #[test]

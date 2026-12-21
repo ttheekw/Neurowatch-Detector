@@ -244,7 +244,13 @@ fn a_camera_is_analysed_with_nothing_reported_in_an_empty_scene() {
         .find(|(m, p)| m == method::STATUS && counted(p))
         .map(|(_, p)| p["bindings"][0].clone())
         .expect("the camera was analysed");
-    assert_eq!(status["decoder"], "CPU (software) · scaled down on the CPU");
+    // Who decodes, where the model runs and how fast, who scales.
+    let decoder = status["decoder"].as_str().unwrap_or_default();
+    assert!(
+        decoder.starts_with("CPU (software) · CPU detection")
+            && decoder.ends_with(" · scaled down on the CPU"),
+        "{decoder}"
+    );
     assert!(
         status["figures"].as_array().is_none_or(Vec::is_empty),
         "no counts are shown"
@@ -255,6 +261,65 @@ fn a_camera_is_analysed_with_nothing_reported_in_an_empty_scene() {
     );
     let (detached, _) = node.call(method::DETACH, json!({"binding": 4, "reason": "test"}));
     assert_eq!(detached.unwrap(), Value::Null);
+}
+
+/// `device` and `threads` are settings of the camera, changed while it runs:
+/// an accelerator that cannot be used costs no picture and is explained, and
+/// going back to the CPU takes the explanation away.
+#[test]
+fn where_the_model_runs_is_changed_in_the_cameras_settings() {
+    use nw_detect::engine::Device;
+    if !Device::Cuda.offered() || std::env::var_os("ORT_DYLIB_PATH").is_some() {
+        return;
+    }
+    let mut node = Node::connect();
+    let manifest = hello(&mut node);
+    let device = &manifest["config_schema"]["properties"]["device"];
+    assert!(device["enum"].as_array().unwrap().contains(&json!("cuda")));
+    let config = |device: &str, threads: u8| json!({"decoder": "software", "analysis_fps": 5, "device": device, "threads": threads});
+    node.call(
+        method::ATTACH,
+        json!({"binding": 9, "camera": {"id": "cam-9", "name": "Yard"}, "config": config("cuda", 0)}),
+    )
+    .0
+    .unwrap();
+    let said = |seen: &[(String, Value)], detail: &dyn Fn(Option<&str>) -> bool| {
+        seen.iter().any(|(m, p)| {
+            let status = &p["bindings"][0];
+            m == method::STATUS
+                && status["state"] == "running"
+                && status["decoder"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("CPU detection"))
+                && detail(status["detail"].as_str())
+        })
+    };
+    let explained = |detail: Option<&str>| {
+        detail.is_some_and(|d| d.contains("ONNX Runtime") || d.contains("CUDA"))
+    };
+    let seen = analyse(&mut node, 9, ball_units(150), 320, 240, &|seen| {
+        said(seen, &explained)
+    });
+    assert!(said(&seen, &explained), "runs on the CPU, saying why");
+
+    node.call(
+        method::CONFIGURE,
+        json!({"binding": 9, "config": config("cpu", 2)}),
+    )
+    .0
+    .unwrap();
+    let seen = analyse(&mut node, 9, ball_units(150), 320, 240, &|seen| {
+        said(seen, &|detail| detail.is_none())
+    });
+    assert!(
+        said(&seen, &|detail| detail.is_none()),
+        "nothing to explain"
+    );
+    let refused = node.call(
+        method::VALIDATE_CONFIG,
+        json!({"config": {"device": "abacus"}}),
+    );
+    assert_eq!(refused.0.unwrap()["ok"], false);
 }
 
 /// A real picture of a person, if the run provides one
@@ -534,7 +599,10 @@ fn local_desktop_pictures_prove_locality_and_keep_capture_identity() {
     assert!(
         notices.iter().any(|(m, p)| m == method::STATUS
             && p["bindings"][0]["decoder"]
-                == "NeuroWatch's pictures (no decoding here) · scaled down on the CPU"
+                .as_str()
+                .is_some_and(|decoder| decoder.starts_with("NeuroWatch's pictures")
+                    && decoder.contains(" · CPU detection")
+                    && decoder.ends_with(" · scaled down on the CPU"))
             && p["bindings"][0]["frames"].as_u64().unwrap_or(0) > 0),
         "shared raw pictures must be analysed: {notices:?}"
     );

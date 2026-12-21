@@ -22,10 +22,13 @@ SERVICE_HOOK="$ROOT/scripts/packaging/session-service.sh"
 # The GStreamer plugins the analysis pipelines use (src/worker.rs).
 PLUGINS=(coreelements app playback typefindfunctions videoconvertscale
     videoparsersbad libav)
-# Hardware decoding (--hardware-decoding), when the SDK has them. They may
-# need host libraries that are only recommended: without them the plugin
-# does not load and decoding stays in software.
-OPTIONAL_PLUGINS=(va nvcodec)
+# Hardware decoding (a camera's Video decoder setting), when the SDK has
+# them: VA-API (va), NVIDIA NVDEC (nvcodec) and, for ARM boards such as the
+# Raspberry Pi, V4L2's stateful (video4linux2: v4l2h264dec) and stateless
+# (v4l2codecs: v4l2slh264dec, v4l2slh265dec) decoders. They may need host
+# libraries that are only recommended: without them the plugin does not load
+# and decoding stays in software.
+OPTIONAL_PLUGINS=(va nvcodec video4linux2 v4l2codecs)
 # Libraries taken from the SDK; everything else comes from the host.
 BUNDLED_LIBS='^lib(gst|av|sw|postproc|orc-0\.4)'
 # Host libraries the bundle may need directly, and the packages that hold them.
