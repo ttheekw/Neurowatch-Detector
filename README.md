@@ -81,7 +81,10 @@ Older versions, release notes and `SHA256SUMS`: [all releases](https://github.co
 Linux packages target glibc 2.35 or newer and require the host's GLib and standard runtime
 libraries (installed automatically by native packages). The release workflow checks ARM builds
 in Ubuntu 22.04, Debian 12/13 and Fedora containers; 64-bit Raspberry Pi OS (bookworm) meets the requirement but has not been
-tried on a Pi.
+tried on a Pi. For a camera's **V4L2 (ARM boards)** decoder the Linux packages carry GStreamer's V4L2
+decoders: the stateful `v4l2h264dec`/`v4l2h265dec` (a Raspberry Pi 4's H.264), and the stateless
+`v4l2slh264dec`/`v4l2slh265dec` (a Pi 4's or Pi 5's H.265) when the bundled GStreamer was built with them
+(`--check` lists the ones found).
 
 ### Install
 

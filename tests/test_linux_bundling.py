@@ -46,6 +46,7 @@ class LinuxBundlingTests(unittest.TestCase):
                      f"-Wl,-rpath-link,{self.system / 'lib'}",
                      "-Wl,-rpath,$ORIGIN/../gstreamer/lib", "-Wl,--disable-new-dtags")
         plugin = self.work / "plugin.so"
+        self.plugin = plugin
         self.compile("int fixture(void) { return 0; }", plugin, "-shared", "-fPIC")
         for name in ("coreelements", "app", "playback", "typefindfunctions", "videoconvertscale",
                      "videoparsersbad", "libav"):
@@ -111,6 +112,22 @@ class LinuxBundlingTests(unittest.TestCase):
         # library path, not from -L: without the SDK there, the link fails.
         self.assert_bundle_runs(self.package())
         self.assertEqual(self.build_library_path.read_text().split(":")[0], str(self.sdk / "lib"))
+
+    def test_arm_boards_hardware_decoders_are_bundled_when_the_sdk_has_them(self):
+        # A Raspberry Pi decodes with V4L2: the stateful v4l2h264dec
+        # (video4linux2) and the stateless v4l2slh264dec/v4l2slh265dec
+        # (v4l2codecs). Without them in the bundle the V4L2 choice can never work.
+        for name in ("video4linux2", "v4l2codecs"):
+            shutil.copyfile(self.plugin, self.sdk / f"lib/gstreamer-1.0/libgst{name}.so")
+        bundle = self.assert_bundle_runs(self.package())
+        for name in ("video4linux2", "v4l2codecs"):
+            self.assertTrue((bundle / f"gstreamer/lib/gstreamer-1.0/libgst{name}.so").is_file(), name)
+
+    def test_an_sdk_without_hardware_decoders_still_packages(self):
+        result = self.package()
+        bundle = self.assert_bundle_runs(result)
+        self.assertIn("SDK has no v4l2codecs plugin: left out", result.stdout)
+        self.assertFalse((bundle / "gstreamer/lib/gstreamer-1.0/libgstv4l2codecs.so").exists())
 
     def test_missing_system_orc_license_fails_packaging(self):
         self.copyright.unlink()

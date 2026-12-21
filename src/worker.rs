@@ -270,7 +270,9 @@ pub fn hardware_decoders() -> Vec<&'static str> {
         "qsvh264dec",
         "qsvh265dec",
         "v4l2slh264dec",
+        "v4l2slh265dec",
         "v4l2h264dec",
+        "v4l2h265dec",
         "d3d11h264dec",
         "d3d12h264dec",
     ]
