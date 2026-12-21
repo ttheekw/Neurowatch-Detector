@@ -1,5 +1,7 @@
 //! Object detection with a YOLOX model (Apache-2.0, trained on COCO) run by
-//! tract, a pure-Rust ONNX runtime: no native libraries to ship.
+//! tract, a pure-Rust ONNX runtime: no native libraries to ship. An
+//! accelerator ONNX Runtime can use runs it instead when one is asked for
+//! and works ([`crate::engine`]); tract stays loaded to take over.
 //!
 //! One model is loaded per process and shared by every camera's worker
 //! ([`install`], [`shared`]). A picture goes in as RGB of any size; it is
@@ -8,9 +10,12 @@
 //! thinned with per-class non-maximum suppression. What the model's classes are comes
 //! from its class file ([`ClassList`]).
 use crate::classes::ClassList;
+use crate::engine::{Device, EngineOptions, EngineStatus, Fallback};
 use crate::settings::DetectSettings;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "onnxruntime")]
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tract_onnx::prelude::*;
 
 /// The model built into the binary: YOLOX-Nano, 416×416.
@@ -20,11 +25,26 @@ const PAD: f32 = 114.0;
 const NMS_IOU: f32 = 0.45;
 /// Boxes considered before suppression, highest scores first.
 const MAX_CANDIDATES: usize = 300;
+/// Accelerator failures in a row after which the model stays on tract.
+#[cfg(feature = "onnxruntime")]
+const GIVE_UP_AFTER: u32 = 3;
 
 type Plan = Arc<TypedSimplePlan>;
 
 pub struct Model {
     plan: Plan,
+    /// The model on an accelerator, while it is used.
+    #[cfg(feature = "onnxruntime")]
+    accelerated: Option<crate::engine::OrtRunner>,
+    /// The accelerator's failures in a row.
+    #[cfg(feature = "onnxruntime")]
+    failures: AtomicU32,
+    /// Set after [`GIVE_UP_AFTER`] of them, for good: another camera's
+    /// picture that was still running then must not bring it back.
+    #[cfg(feature = "onnxruntime")]
+    given_up: AtomicBool,
+    /// Why the model is on tract although an accelerator was asked for.
+    fallback: Mutex<Option<Fallback>>,
     /// The square input's side, in pixels.
     pub size: usize,
     /// Where it came from, for the logs and `--check`.
@@ -42,6 +62,15 @@ pub fn install(
     path: Option<&std::path::Path>,
     classes: Option<&std::path::Path>,
 ) -> anyhow::Result<Arc<Model>> {
+    install_with(path, classes, &EngineOptions::default())
+}
+
+/// [`install`], run as `options` ask (`--device`, `--threads`).
+pub fn install_with(
+    path: Option<&std::path::Path>,
+    classes: Option<&std::path::Path>,
+    options: &EngineOptions,
+) -> anyhow::Result<Arc<Model>> {
     if let Some(model) = SHARED.get() {
         return Ok(Arc::clone(model));
     }
@@ -57,7 +86,12 @@ pub fn install(
         Some(path) => {
             let class_file = classes.map_or_else(|| crate::classes::beside(path), PathBuf::from);
             let list = ClassList::load(&class_file)?;
-            Model::load(&std::fs::read(path)?, path.display().to_string(), list)?
+            Model::load_with(
+                &std::fs::read(path)?,
+                path.display().to_string(),
+                list,
+                options,
+            )?
         }
         None => {
             let list = match classes {
@@ -66,7 +100,7 @@ pub fn install(
                     ClassList::built_in().map_err(|e| anyhow::anyhow!("built-in classes: {e}"))?
                 }
             };
-            Model::load(BUILT_IN, "YOLOX-Nano (built in)".into(), list)?
+            Model::load_with(BUILT_IN, "YOLOX-Nano (built in)".into(), list, options)?
         }
     });
     Ok(Arc::clone(SHARED.get_or_init(|| model)))
@@ -110,6 +144,18 @@ impl Detection {
 
 impl Model {
     pub fn load(bytes: &[u8], name: String, classes: ClassList) -> anyhow::Result<Self> {
+        Self::load_with(bytes, name, classes, &EngineOptions::default())
+    }
+
+    /// Load the model on tract, then on the accelerator `options` ask for
+    /// when one is asked for (or found, for [`Device::Auto`]) and gives the
+    /// same answers as tract on a test picture.
+    pub fn load_with(
+        bytes: &[u8],
+        name: String,
+        classes: ClassList,
+        options: &EngineOptions,
+    ) -> anyhow::Result<Self> {
         let model = tract_onnx::onnx()
             .model_for_read(&mut std::io::Cursor::new(bytes))?
             .into_optimized()?;
@@ -139,13 +185,168 @@ impl Model {
                 classes.len()
             );
         }
-        let plan = model.into_runnable()?;
-        Ok(Self {
+        let plan = match crate::engine::tract_executor(options.threads)? {
+            Some(executor) => {
+                model.into_runnable_with_options(&tract_onnx::tract_core::runtime::RunOptions {
+                    executor: Some(executor),
+                    ..Default::default()
+                })?
+            }
+            None => model.into_runnable()?,
+        };
+        #[allow(unused_mut)]
+        let mut loaded = Self {
             plan,
+            #[cfg(feature = "onnxruntime")]
+            accelerated: None,
+            #[cfg(feature = "onnxruntime")]
+            failures: AtomicU32::new(0),
+            #[cfg(feature = "onnxruntime")]
+            given_up: AtomicBool::new(false),
+            fallback: Mutex::new(None),
             size,
             name,
             classes: Arc::new(classes),
-        })
+        };
+        #[cfg(feature = "onnxruntime")]
+        {
+            let accelerated = crate::engine::accelerate(bytes, options)
+                .and_then(|runner| runner.map(|runner| loaded.check_agrees(runner)).transpose());
+            match accelerated {
+                Ok(runner) => loaded.accelerated = runner,
+                Err(fallback) => {
+                    tracing::warn!(device = fallback.wanted.id(), reason = %fallback.why,
+                        "Detection stays on the CPU");
+                    loaded.fallback = Mutex::new(Some(fallback));
+                }
+            }
+        }
+        #[cfg(not(feature = "onnxruntime"))]
+        if !options.device.candidates().is_empty() {
+            let wanted = options.device;
+            loaded.fallback = Mutex::new(Some(Fallback::new(
+                wanted,
+                format!("no {}", wanted.shown()),
+                "this build has no ONNX Runtime support",
+            )));
+        }
+        Ok(loaded)
+    }
+
+    /// The accelerator, if its answers on a test picture are tract's (this
+    /// also runs it once, so a device that fails on its first picture fails
+    /// here, and the first camera's picture is not the slow one).
+    #[cfg(feature = "onnxruntime")]
+    fn check_agrees(
+        &self,
+        runner: crate::engine::OrtRunner,
+    ) -> Result<crate::engine::OrtRunner, Fallback> {
+        let device = runner.device;
+        let failed = |why: String| {
+            Fallback::new(
+                device,
+                format!("{} failed", device.shown()),
+                format!("{} could not be used: {why}", device.shown()),
+            )
+        };
+        let (input, _) = letterbox(&test_picture(64, 48), 64, 48, self.size);
+        let copy = |shape: &[usize], data: &[f32]| Ok((shape.to_vec(), data.to_vec()));
+        let reference = self
+            .run_tract(input.clone(), &copy)
+            .map_err(|e| failed(format!("{e:#}")))?;
+        let answer = runner
+            .run(&input, self.size, &copy)
+            .map_err(|e| failed(format!("{e:#}")))?;
+        if answer.0 != reference.0 || !outputs_agree(&reference.1, &answer.1) {
+            return Err(failed(format!(
+                "its results differ from the CPU's (output {:?}, expected {:?})",
+                answer.0, reference.0
+            )));
+        }
+        tracing::info!(device = device.id(), library = %runner.library, "Detection on an accelerator");
+        Ok(runner)
+    }
+
+    /// What runs the model now.
+    pub fn engine(&self) -> EngineStatus {
+        let fallback = self.fallback.lock().ok().and_then(|f| f.clone());
+        #[cfg(feature = "onnxruntime")]
+        if let Some(runner) = self.accelerator() {
+            return EngineStatus {
+                device: runner.device,
+                fallback,
+            };
+        }
+        EngineStatus {
+            device: Device::Cpu,
+            fallback,
+        }
+    }
+
+    /// The accelerator, unless there is none or it was given up.
+    #[cfg(feature = "onnxruntime")]
+    fn accelerator(&self) -> Option<&crate::engine::OrtRunner> {
+        self.accelerated
+            .as_ref()
+            .filter(|_| !self.given_up.load(Ordering::Acquire))
+    }
+
+    /// The ONNX Runtime library in use, for `--check`.
+    pub fn runtime_library(&self) -> Option<String> {
+        #[cfg(feature = "onnxruntime")]
+        if let Some(runner) = self.accelerator() {
+            return Some(runner.library.clone());
+        }
+        None
+    }
+
+    fn run_tract<R>(
+        &self,
+        input: Vec<f32>,
+        decode: crate::engine::Decode<'_, R>,
+    ) -> anyhow::Result<R> {
+        let input = tract_ndarray::Array4::from_shape_vec((1, 3, self.size, self.size), input)?;
+        let outputs = self.plan.run(tvec!(Tensor::from(input).into()))?;
+        let output = outputs[0].to_plain_array_view::<f32>()?;
+        let data = output
+            .as_slice()
+            .ok_or_else(|| anyhow::anyhow!("output is not contiguous"))?;
+        decode(output.shape(), data)
+    }
+
+    /// Run the model on one input, on the accelerator while it works, else
+    /// on tract. A picture the accelerator fails is run on tract; after
+    /// [`GIVE_UP_AFTER`] failures in a row the model stays there.
+    fn infer<R>(&self, input: Vec<f32>, decode: crate::engine::Decode<'_, R>) -> anyhow::Result<R> {
+        #[cfg(feature = "onnxruntime")]
+        if let Some(runner) = self.accelerator() {
+            match runner.run(&input, self.size, decode) {
+                Ok(found) => {
+                    self.failures.store(0, Ordering::Release);
+                    return Ok(found);
+                }
+                Err(error) => {
+                    let failures = self.failures.fetch_add(1, Ordering::AcqRel) + 1;
+                    tracing::warn!(device = runner.device.id(), %error, failures,
+                        "The accelerator failed a picture: it is run on the CPU");
+                    if failures >= GIVE_UP_AFTER && !self.given_up.swap(true, Ordering::AcqRel) {
+                        let device = runner.device;
+                        if let Ok(mut fallback) = self.fallback.lock() {
+                            *fallback = Some(Fallback::new(
+                                device,
+                                format!("{} failed", device.shown()),
+                                format!(
+                                    "{} failed {GIVE_UP_AFTER} pictures in a row ({error:#}): \
+                                     detection carries on on the CPU until the plugin restarts",
+                                    device.shown()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        self.run_tract(input, decode)
     }
 
     /// Every class's objects in an RGB picture (`width × height`, rows
@@ -183,20 +384,32 @@ impl Model {
             rgb.len()
         );
         let (input, ratio) = letterbox(rgb, width, height, self.size);
-        let input = tract_ndarray::Array4::from_shape_vec((1, 3, self.size, self.size), input)?;
-        let outputs = self.plan.run(tvec!(Tensor::from(input).into()))?;
-        let output = outputs[0].to_plain_array_view::<f32>()?;
-        let shape = output.shape().to_vec();
+        self.infer(input, &|shape, data| {
+            self.decode(shape, data, ratio, (width, height), thresholds, lowest)
+        })
+    }
+
+    /// The detections in the model's raw output (`shape`, `data`) for a
+    /// picture of `width × height` letterboxed at `ratio`.
+    fn decode(
+        &self,
+        shape: &[usize],
+        data: &[f32],
+        ratio: f32,
+        (width, height): (usize, usize),
+        thresholds: &[Option<f32>],
+        lowest: f32,
+    ) -> anyhow::Result<Vec<Detection>> {
         let rows = shape.get(1).copied().unwrap_or(0);
         let columns = shape.get(2).copied().unwrap_or(0);
         anyhow::ensure!(
-            shape.len() == 3 && columns == 5 + self.classes.len() && rows == anchors(self.size),
+            shape.len() == 3
+                && columns == 5 + self.classes.len()
+                && rows == anchors(self.size)
+                && data.len() >= rows * columns,
             "unexpected output shape {shape:?} for {} classes",
             self.classes.len()
         );
-        let data = output
-            .as_slice()
-            .ok_or_else(|| anyhow::anyhow!("output is not contiguous"))?;
         let mut candidates = Vec::new();
         for (row, (grid_x, grid_y, stride)) in grid(self.size).enumerate() {
             let values = &data[row * columns..(row + 1) * columns];
@@ -266,6 +479,35 @@ pub fn keep(detections: Vec<Detection>, settings: &DetectSettings) -> Vec<Detect
             !settings.ignored(x, y)
         })
         .collect()
+}
+
+#[cfg(any(test, feature = "onnxruntime"))]
+/// Whether two runs of the model agree: the same values, give or take what
+/// a GPU's arithmetic changes.
+fn outputs_agree(expected: &[f32], found: &[f32]) -> bool {
+    expected.len() == found.len()
+        && expected
+            .iter()
+            .zip(found)
+            .all(|(a, b)| (a - b).abs() <= 2e-2 + 2e-2 * a.abs())
+}
+
+#[cfg(any(test, feature = "onnxruntime"))]
+/// A test picture with edges and colours (not only grey), `width × height` RGB.
+fn test_picture(width: usize, height: usize) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            let inside =
+                (width / 4..3 * width / 4).contains(&x) && (height / 3..height).contains(&y);
+            rgb.extend_from_slice(&if inside {
+                [200, 40, 30]
+            } else {
+                [(x * 255 / width) as u8, (y * 255 / height) as u8, 128]
+            });
+        }
+    }
+    rgb
 }
 
 fn anchors(size: usize) -> usize {
@@ -480,6 +722,169 @@ pub(crate) mod tests {
             .err()
             .map(|e| e.to_string());
         assert!(error.is_some_and(|e| e.contains("80 classes")), "refused");
+    }
+
+    fn tract_only() -> EngineOptions {
+        EngineOptions {
+            device: Device::Cpu,
+            ..EngineOptions::default()
+        }
+    }
+
+    #[test]
+    fn more_threads_give_the_same_answers() {
+        let classes = || ClassList::built_in().unwrap();
+        let one = Model::load_with(BUILT_IN, "one".into(), classes(), &tract_only()).unwrap();
+        let four = Model::load_with(
+            BUILT_IN,
+            "four".into(),
+            classes(),
+            &EngineOptions {
+                threads: Some(4),
+                ..tract_only()
+            },
+        )
+        .unwrap();
+        let (input, _) = letterbox(&test_picture(416, 234), 416, 234, one.size);
+        let copy = |_: &[usize], data: &[f32]| Ok(data.to_vec());
+        let a = one.run_tract(input.clone(), &copy).unwrap();
+        let b = four.run_tract(input, &copy).unwrap();
+        assert!(outputs_agree(&a, &b));
+        assert_eq!(four.engine().device, Device::Cpu);
+    }
+
+    #[test]
+    fn the_cpu_asked_for_is_tract_with_nothing_to_explain() {
+        let model = Model::load_with(
+            BUILT_IN,
+            "m".into(),
+            ClassList::built_in().unwrap(),
+            &tract_only(),
+        )
+        .unwrap();
+        assert_eq!(
+            model.engine(),
+            EngineStatus {
+                device: Device::Cpu,
+                fallback: None
+            }
+        );
+        assert_eq!(model.runtime_library(), None);
+    }
+
+    #[test]
+    fn an_accelerator_that_cannot_load_leaves_detection_on_the_cpu_saying_why() {
+        if !Device::Cuda.offered() || std::env::var_os("ORT_DYLIB_PATH").is_some() {
+            return;
+        }
+        let model = Model::load_with(
+            BUILT_IN,
+            "m".into(),
+            ClassList::built_in().unwrap(),
+            &EngineOptions {
+                device: Device::Cuda,
+                onnxruntime: Some(std::env::temp_dir().join("nw-detect-no-onnxruntime")),
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        let engine = model.engine();
+        assert_eq!(engine.device, Device::Cpu);
+        let fallback = engine.fallback.unwrap();
+        assert_eq!(fallback.wanted, Device::Cuda);
+        assert!(!fallback.short.is_empty());
+        let grey = vec![128u8; 640 * 360 * 3];
+        assert!(
+            model.detect(&grey, 640, 360, 0.5).unwrap().is_empty(),
+            "still detects"
+        );
+    }
+
+    /// Run with `ORT_DYLIB_PATH` naming an ONNX Runtime library (1.18 or
+    /// newer) to compare the engines; skipped without one.
+    #[cfg(feature = "onnxruntime")]
+    #[test]
+    fn onnx_runtime_gives_tracts_answers() {
+        let Some(library) = std::env::var_os("ORT_DYLIB_PATH")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+        else {
+            eprintln!("skipped: set ORT_DYLIB_PATH to an ONNX Runtime library to compare engines");
+            return;
+        };
+        let mut model = Model::load_with(
+            BUILT_IN,
+            "m".into(),
+            ClassList::built_in().unwrap(),
+            &tract_only(),
+        )
+        .unwrap();
+        let runner = crate::engine::on_cpu(BUILT_IN, &library).unwrap();
+        let copy = |shape: &[usize], data: &[f32]| Ok((shape.to_vec(), data.to_vec()));
+        let pictures = [
+            (416, 234, test_picture(416, 234)),
+            (640, 360, vec![128u8; 640 * 360 * 3]),
+            (300, 400, test_picture(300, 400)),
+        ];
+        for (width, height, rgb) in &pictures {
+            let (input, _) = letterbox(rgb, *width, *height, model.size);
+            let (tract_shape, tract) = model.run_tract(input.clone(), &copy).unwrap();
+            let (ort_shape, ort) = runner.run(&input, model.size, &copy).unwrap();
+            assert_eq!(tract_shape, ort_shape);
+            let worst = tract
+                .iter()
+                .zip(&ort)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst < 1e-3, "{width}×{height}: outputs differ by {worst}");
+        }
+        let (width, height, rgb) = &pictures[0];
+        let on_tract = model.detect(rgb, *width, *height, 0.01).unwrap();
+        let runner = model
+            .check_agrees(runner)
+            .expect("ONNX Runtime agrees with tract");
+        model.accelerated = Some(runner);
+        assert_eq!(model.engine().device, Device::Cpu);
+        assert!(model.runtime_library().is_some(), "ONNX Runtime ran it");
+        let on_ort = model.detect(rgb, *width, *height, 0.01).unwrap();
+        assert_eq!(on_tract.len(), on_ort.len());
+        for (a, b) in on_tract.iter().zip(&on_ort) {
+            assert_eq!(a.class, b.class);
+            assert!((a.score - b.score).abs() < 1e-3);
+            for (x, y) in a.rect.iter().zip(&b.rect) {
+                assert!((x - y).abs() < 1e-3);
+            }
+        }
+    }
+
+    /// As above, with `ORT_DYLIB_PATH`: an accelerator that fails every
+    /// picture loses none of them and is given up for good.
+    #[cfg(feature = "onnxruntime")]
+    #[test]
+    fn an_accelerator_that_keeps_failing_is_given_up() {
+        let Some(library) = std::env::var_os("ORT_DYLIB_PATH")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+        else {
+            eprintln!("skipped: set ORT_DYLIB_PATH to an ONNX Runtime library");
+            return;
+        };
+        let classes = ClassList::built_in().unwrap();
+        let mut model = Model::load_with(BUILT_IN, "m".into(), classes, &tract_only()).unwrap();
+        let mut runner = crate::engine::on_cpu(BUILT_IN, &library).unwrap();
+        runner.break_input();
+        runner.device = Device::Cuda;
+        model.accelerated = Some(runner);
+        let grey = vec![128u8; 640 * 360 * 3];
+        for picture in 1..=GIVE_UP_AFTER {
+            assert_eq!(model.engine().device, Device::Cuda, "picture {picture}");
+            assert!(model.detect(&grey, 640, 360, 0.5).is_ok(), "run on the CPU");
+        }
+        model.failures.store(0, Ordering::Release); // a late success elsewhere
+        let engine = model.engine();
+        assert_eq!(engine.device, Device::Cpu);
+        assert_eq!(engine.fallback.unwrap().short, "CUDA failed");
+        assert!(model.detect(&grey, 640, 360, 0.5).is_ok());
     }
 
     #[test]

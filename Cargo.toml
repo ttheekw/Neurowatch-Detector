@@ -30,6 +30,20 @@ libc = "0.2"
 ring = "0.17"
 # Pure-Rust ONNX inference (MIT/Apache-2.0): no native runtime to ship.
 tract-onnx = "0.23"
+# tract's matrix products on a thread pool, for --threads (rayon: MIT/Apache-2.0).
+tract-linalg = { version = "0.23", features = ["multithread-mm"] }
+rayon = "1"
+# ONNX Runtime (MIT) for a GPU or other accelerator, loaded at run time only
+# when one is asked for or found: nothing to ship, nothing required.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = [
+    "std", "tracing", "load-dynamic", "api-18",
+], optional = true }
+
+[features]
+default = ["onnxruntime"]
+# --device cuda|tensorrt|openvino|directml through an ONNX Runtime library the
+# machine has (loaded at run time; detection stays on tract without it).
+onnxruntime = ["dep:ort"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Threading"] }

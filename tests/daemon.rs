@@ -244,7 +244,13 @@ fn a_camera_is_analysed_with_nothing_reported_in_an_empty_scene() {
         .find(|(m, p)| m == method::STATUS && counted(p))
         .map(|(_, p)| p["bindings"][0].clone())
         .expect("the camera was analysed");
-    assert_eq!(status["decoder"], "CPU (software) · scaled down on the CPU");
+    // Who decodes, where the model runs and how fast, who scales.
+    let decoder = status["decoder"].as_str().unwrap_or_default();
+    assert!(
+        decoder.starts_with("CPU (software) · CPU detection")
+            && decoder.ends_with(" · scaled down on the CPU"),
+        "{decoder}"
+    );
     assert!(
         status["figures"].as_array().is_none_or(Vec::is_empty),
         "no counts are shown"
@@ -534,7 +540,10 @@ fn local_desktop_pictures_prove_locality_and_keep_capture_identity() {
     assert!(
         notices.iter().any(|(m, p)| m == method::STATUS
             && p["bindings"][0]["decoder"]
-                == "NeuroWatch's pictures (no decoding here) · scaled down on the CPU"
+                .as_str()
+                .is_some_and(|decoder| decoder.starts_with("NeuroWatch's pictures")
+                    && decoder.contains(" · CPU detection")
+                    && decoder.ends_with(" · scaled down on the CPU"))
             && p["bindings"][0]["frames"].as_u64().unwrap_or(0) > 0),
         "shared raw pictures must be analysed: {notices:?}"
     );

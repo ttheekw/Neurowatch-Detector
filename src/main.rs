@@ -1,6 +1,7 @@
 //! `nw-detect`: the object detection plugin daemon. NeuroWatch connects to
 //! it and sends bound cameras' video; it answers with object events.
 use nw_analytics_protocol::address::Address;
+use nw_detect::engine::{Device, EngineOptions};
 use nw_detect::{access, server, worker::Options};
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,7 @@ const USAGE: &str = "\
 nw-detect: NeuroWatch object detection plugin
 
 Usage: nw-detect [--listen ADDRESS] [--identity PATH] [--access-codes PATH] [--model PATH] [--classes FILE]
+                 [--device DEVICE] [--threads N] [--onnxruntime PATH]
        nw-detect access-codes add|limit|remove|list PATH …   (see access-codes --help)
 
   --listen ADDRESS      unix:/path, pipe:\\\\.\\pipe\\NAME, tcp:127.0.0.1:PORT,
@@ -25,9 +27,21 @@ Usage: nw-detect [--listen ADDRESS] [--identity PATH] [--access-codes PATH] [--m
                         or YOLOX-S, more accurate and slower); its classes are
                         read from the same path ending in .json
   --classes FILE        the model's class file, instead of PATH with .json
-  --check               check GStreamer and the model, and time one detection
+  --device DEVICE       where the model runs: {devices} (default: auto = an
+                        accelerator when an ONNX Runtime library is found and
+                        works, else the CPU). Anything but cpu runs through
+                        ONNX Runtime; one that cannot be used leaves detection
+                        on the CPU, and the camera's status says why
+                        (also NW_DETECT_DEVICE)
+  --threads N           threads for one picture: the CPU's matrix products, or
+                        ONNX Runtime's CPU operators (default: one thread on the
+                        CPU, ONNX Runtime's own choice; also NW_DETECT_THREADS);
+                        try --check with a few values
+  --onnxruntime PATH    the ONNX Runtime library (1.18 or newer; default:
+                        ORT_DYLIB_PATH, else beside bin/ or in onnxruntime/lib)
+  --check               check GStreamer and the model, and time detection where it runs
   --version             print the version
-  RUST_LOG              log filter (default: info)";
+  RUST_LOG              log filter (default: info,ort=warn)";
 
 const ACCESS_USAGE: &str = "\
 nw-detect access-codes: the codes recorders must send (as the plugin's vendor
@@ -56,6 +70,8 @@ fn main() -> anyhow::Result<()> {
     let mut open = false;
     let mut model = None;
     let mut classes = None;
+    let mut engine = engine_from_environment()?;
+    let mut check_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -89,6 +105,26 @@ fn main() -> anyhow::Result<()> {
                         .ok_or_else(|| anyhow::anyhow!("--classes needs a path"))?,
                 ))
             }
+            "--device" => {
+                engine.device = parse_device(
+                    &args
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--device needs a device"))?,
+                )?
+            }
+            "--threads" => {
+                engine.threads = Some(parse_threads(
+                    &args
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("--threads needs a number"))?,
+                )?)
+            }
+            "--onnxruntime" => {
+                engine.onnxruntime = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--onnxruntime needs a path"))?,
+                ))
+            }
             "--hardware-decoding" => eprintln!(
                 "nw-detect: --hardware-decoding is ignored: choose each camera's Video decoder in its settings"
             ),
@@ -100,23 +136,27 @@ fn main() -> anyhow::Result<()> {
                 )
             }
             "--open" => open = true,
-            "--check" => return check(model.as_deref(), classes.as_deref()),
+            "--check" => check_only = true,
             "--version" => {
                 println!("nw-detect {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{}", usage());
                 return Ok(());
             }
-            other => anyhow::bail!("unknown argument {other:?}\n\n{USAGE}"),
+            other => anyhow::bail!("unknown argument {other:?}\n\n{}", usage()),
         }
+    }
+    engine.cache = Some(state_dir().join("tensorrt"));
+    if check_only {
+        return check(model.as_deref(), classes.as_deref(), &engine);
     }
     use_bundled_gstreamer();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,ort=warn")),
         )
         .init();
     // A list that cannot be read stops the daemon: never serve everyone instead.
@@ -126,11 +166,14 @@ fn main() -> anyhow::Result<()> {
     });
     access.watch()?;
     gstreamer::init()?;
-    let loaded = nw_detect::detector::install(model.as_deref(), classes.as_deref())?;
+    let loaded = nw_detect::detector::install_with(model.as_deref(), classes.as_deref(), &engine)?;
+    let running = loaded.engine();
     tracing::info!(
         model = %loaded.name,
         classes = loaded.classes.len(),
         input = loaded.size,
+        device = running.device.id(),
+        threads = engine.threads.unwrap_or(0),
         "Model loaded"
     );
     if let Some(parent) = parent {
@@ -153,18 +196,7 @@ fn main() -> anyhow::Result<()> {
         "nw-detect starting"
     );
     nw_detect::memory::report();
-    let identity = identity.unwrap_or_else(|| {
-        std::env::var_os("XDG_STATE_HOME")
-            .or_else(|| std::env::var_os("LOCALAPPDATA"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join(".local/state")
-            })
-            .join("neurowatch/plugins/nw-detect.key")
-    });
+    let identity = identity.unwrap_or_else(|| state_root().join("nw-detect.key"));
     let key = nw_analytics_sdk::secrets::signing_key(&identity)?;
     // As NeuroWatch's Plugins page shows it, to compare before approving.
     let public = nw_analytics_sdk::identity::public_key(&key);
@@ -179,8 +211,78 @@ fn main() -> anyhow::Result<()> {
     server::listen_with_identity(&address, options, std::sync::Arc::new(key), access)
 }
 
+/// The usage text, with the devices this build offers here.
+fn usage() -> String {
+    USAGE.replace("{devices}", &Device::choices().join(", "))
+}
+
+/// `NW_DETECT_DEVICE` and `NW_DETECT_THREADS`, for a service started without
+/// arguments; the flags win.
+fn engine_from_environment() -> anyhow::Result<EngineOptions> {
+    let mut engine = EngineOptions::default();
+    if let Some(device) = std::env::var("NW_DETECT_DEVICE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        engine.device =
+            parse_device(device.trim()).map_err(|e| anyhow::anyhow!("NW_DETECT_DEVICE: {e}"))?;
+    }
+    if let Some(threads) = std::env::var("NW_DETECT_THREADS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        engine.threads = Some(
+            parse_threads(threads.trim()).map_err(|e| anyhow::anyhow!("NW_DETECT_THREADS: {e}"))?,
+        );
+    }
+    Ok(engine)
+}
+
+fn parse_device(value: &str) -> anyhow::Result<Device> {
+    value.parse::<Device>().map_err(anyhow::Error::msg)
+}
+
+/// 1 to 64 threads (0: the default).
+fn parse_threads(value: &str) -> anyhow::Result<usize> {
+    let threads: usize = value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("--threads needs a whole number, not {value:?}"))?;
+    anyhow::ensure!(threads <= 64, "--threads: at most 64");
+    Ok(threads)
+}
+
+/// `<state>/neurowatch/plugins`: where the plugin keeps its key.
+fn state_root() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".local/state")
+        })
+        .join("neurowatch/plugins")
+}
+
+/// This plugin's own folder in [`state_root`] (TensorRT's engines).
+fn state_dir() -> PathBuf {
+    state_root().join("nw-detect")
+}
+
 /// `--check`: the GStreamer in use and whether it can run the analysis.
-fn check(model: Option<&Path>, classes: Option<&Path>) -> anyhow::Result<()> {
+fn check(
+    model: Option<&Path>,
+    classes: Option<&Path>,
+    engine: &EngineOptions,
+) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,ort=error")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     use_bundled_gstreamer();
     gstreamer::init()?;
     println!("nw-detect {}", env!("CARGO_PKG_VERSION"));
@@ -211,15 +313,49 @@ fn check(model: Option<&Path>, classes: Option<&Path>) -> anyhow::Result<()> {
             scalers.join(", ")
         }
     );
-    let loaded = nw_detect::detector::install(model, classes)?;
+    let loaded = nw_detect::detector::install_with(model, classes, engine)?;
     let grey = vec![114u8; nw_detect::worker::ANALYSIS_WIDTH * 234 * 3];
     let started = std::time::Instant::now();
     loaded.detect(&grey, nw_detect::worker::ANALYSIS_WIDTH, 234, 0.5)?;
+    let first = started.elapsed();
+    // The first picture includes warming up: time a few more.
+    let mut times = nw_detect::engine::InferenceTimes::default();
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        loaded.detect(&grey, nw_detect::worker::ANALYSIS_WIDTH, 234, 0.5)?;
+        times.add(started.elapsed());
+    }
     println!(
         "Model: {} ({0}×{0} input); one picture took {1} ms",
         loaded.size,
-        started.elapsed().as_millis(),
+        first.as_millis(),
     );
+    let running = loaded.engine();
+    println!(
+        "Detection: {}{}{}",
+        running.words(times.average()),
+        match engine.threads {
+            Some(threads) if threads > 0 => format!(", --threads {threads}"),
+            _ => String::new(),
+        },
+        loaded
+            .runtime_library()
+            .map(|library| format!(" (ONNX Runtime: {library})"))
+            .unwrap_or_default()
+    );
+    if let Some(fallback) = running.fallback {
+        println!("Not on {}: {}", fallback.wanted.shown(), fallback.why);
+        #[cfg(feature = "onnxruntime")]
+        if fallback.why == nw_detect::engine::NOT_FOUND {
+            let looked: Vec<String> =
+                nw_detect::engine::runtime_candidates(engine.onnxruntime.as_deref())
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+            println!("Looked for ONNX Runtime at: {}", looked.join(", "));
+        }
+    }
+    println!("Devices offered: {}", Device::choices().join(", "));
     println!("Model file: {}", loaded.name);
     println!(
         "Classes: {} ({} classes)",

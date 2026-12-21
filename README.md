@@ -14,7 +14,8 @@ NeuroWatch sends it the cameras' compressed H.264/H.265 video (or pictures the r
 decodes for a screen); the plugin decodes and analyses the video itself, on the CPU, with a small
 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) model (Apache-2.0) built in. There is no
 native AI runtime to install: inference runs on [tract](https://github.com/sonos/tract), a
-pure-Rust ONNX runtime. Apache-2.0, like NeuroWatch.
+pure-Rust ONNX runtime. An NVIDIA GPU or another accelerator can run it instead through an ONNX
+Runtime you install ([Where the model runs](#where-the-model-runs)). Apache-2.0, like NeuroWatch.
 
 NeuroWatch's packages don't include this plugin. In NeuroWatch versions with one-click setup, an
 administrator installs it from NeuroWatch's **Plugins** page with one click: see
@@ -214,10 +215,11 @@ pictures NeuroWatch already decoded (in system memory) scale on the CPU. The GPU
 and per camera: one that is not installed is never used, a video that is not larger than the
 analysis size is not sent through it, and one that fails to start, gives no picture in 10 s or keeps
 failing is dropped for that camera (until its Video decoder setting changes) while the same
-decoder carries on with CPU scaling. The camera's status says who decoded and who scaled, for
-example `VA-API (Intel, AMD) · scaled down on the GPU` or `CPU (software) · scaled down on the CPU`,
-with the reason (for example "Scaling on the CPU: vapostproc could not scale this video") in its
-detail. `--check` lists the hardware decoders and the GPU scalers found. Preserve the identity file across restarts. Unix
+decoder carries on with CPU scaling. The camera's status says who decoded, where the model runs
+and how long a picture takes (the average of the last 16), and who scaled, for example
+`VA-API (Intel, AMD) · CPU detection 40 ms/picture · scaled down on the GPU` or
+`CPU (software) · CUDA detection 6 ms/picture · scaled down on the CPU`, with the reason for
+a fallback (for example "Scaling on the CPU: vapostproc could not scale this video") in its detail. `--check` lists the hardware decoders and the GPU scalers found. Preserve the identity file across restarts. Unix
 socket directories are private (0700), sockets and secret files owner-only (0600); Windows uses
 local named pipes and DPAPI-protected keys. QUIC binds its TLS certificate to the same plugin key.
 The host must approve that key and permissions before sending media or credentials.
@@ -322,6 +324,42 @@ YOLOX-Nano, so two pictures a second per camera use under a tenth of one core. T
 measurement, not a benchmark: run `nw-detect --check` to time it on your machine.
 `--model PATH` loads a larger YOLOX export, such as YOLOX-Tiny, for better accuracy on small
 objects at about three times the work; see [models/README.md](models/README.md).
+
+### Where the model runs
+
+`--device` chooses it, or `NW_DETECT_DEVICE` for a copy started without arguments, for every camera
+of this copy. For the installed Linux service: `systemctl --user edit nw-detect`, add
+`[Service]` with `Environment=NW_DETECT_DEVICE=cuda ORT_DYLIB_PATH=/path/to/libonnxruntime.so.1`,
+then `systemctl --user restart nw-detect`.
+
+| `--device` | Runs on | Needs |
+|---|---|---|
+| `auto` (default) | an accelerator ONNX Runtime can use (CUDA, else DirectML on Windows) when an ONNX Runtime library is found, else the CPU | nothing: without ONNX Runtime it is the CPU, as before |
+| `cpu` | the CPU, with tract | nothing |
+| `cuda` | NVIDIA GPUs (Linux x86_64/ARM64, Windows) | NVIDIA driver, CUDA 12, cuDNN 9, ONNX Runtime's GPU package |
+| `tensorrt` | NVIDIA GPUs through TensorRT | as `cuda`, plus TensorRT 10; the first start builds an engine for the GPU (minutes), kept under the plugin's state folder |
+| `openvino` | Intel CPUs, GPUs and NPUs (x86_64 Linux and Windows) | an ONNX Runtime built with OpenVINO, and OpenVINO's runtime |
+| `directml` | any DirectX 12 GPU (Windows) | ONNX Runtime's DirectML package |
+
+`--help` lists only the choices the build offers on that platform. Nothing beyond the CPU is
+bundled: ONNX Runtime (1.18 or newer) is loaded when the program starts, from `--onnxruntime PATH`,
+`ORT_DYLIB_PATH`, or `libonnxruntime.so.1` / `onnxruntime.dll` beside the program or in an
+`onnxruntime/lib` folder beside its `bin/`. Before the accelerator is used, its answers on a test
+picture are compared with the CPU's. **Detection never stops for it:** when ONNX Runtime or the
+device cannot be loaded, its answers differ, or it fails three pictures in a row, detection carries
+on on the CPU, the camera's status says so (`CPU detection 40 ms/picture (CUDA failed)`), and
+the reason and what to do (for example "no NVIDIA driver, or one too old for CUDA 12") are in the
+log, the status detail and `--check`. ONNX Runtime's answers have been compared with tract's on its
+CPU provider; the accelerators themselves have not been tried on real hardware yet.
+
+`--threads N` (or `NW_DETECT_THREADS`) sets how many threads work on one picture: tract's matrix
+products on the CPU, or ONNX Runtime's CPU operators. The default is one thread on the CPU (as
+before; each camera has its own) and ONNX Runtime's own choice. The built-in model is small and gains
+little: on an 8-thread laptop busy with other work two threads took about a sixth off a picture's time
+and four or eight nothing. A larger `--model` may gain more; try `nw-detect --check --threads N`.
+`nw-detect --check --device cuda` loads the model where it would run, and prints the device, the
+time per picture and, if it fell back, why. Builds without the default `onnxruntime` feature
+(`cargo build --no-default-features`) run on the CPU only.
 
 **Accuracy.** A small model trained on everyday photos: good on people and vehicles at normal
 CCTV distances in daylight, weaker on small, distant or night-time objects. Raise the confidence

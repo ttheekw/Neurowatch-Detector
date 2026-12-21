@@ -6,6 +6,7 @@ use crate::activity::{Action, Activity};
 use crate::decoding::{self, RunningFailures};
 use crate::detector::{self, Model};
 use crate::drawing;
+use crate::engine::{self, InferenceTimes};
 use crate::manifest::{OBJECTS, ZONES};
 use crate::objects::Objects;
 use crate::scaling::{self, GpuScale, Scaler};
@@ -586,6 +587,8 @@ struct Run {
     meter: Instant,
     fps: f32,
     reported: Instant,
+    /// How long detection took on the last pictures, for the status.
+    times: InferenceTimes,
 }
 
 impl Run {
@@ -635,6 +638,7 @@ impl Run {
             meter: now,
             fps: 0.0,
             reported: now - STATUS_EVERY,
+            times: InferenceTimes::default(),
         }
     }
 
@@ -993,15 +997,19 @@ impl Run {
         self.picture_seq = seq;
         self.frames += 1;
         self.measured += 1;
-        self.detail = if self.raw_layout.is_none() {
-            let notes: Vec<&str> = [&self.decoder_note, &self.scaler_note]
-                .into_iter()
-                .filter_map(|note| note.as_deref())
-                .collect();
-            (!notes.is_empty()).then(|| notes.join("; "))
+        // Why the model is not on the accelerator asked for, whoever decodes.
+        let engine_note = self.model.engine().fallback.map(|fallback| fallback.why);
+        let decoding_notes = if self.raw_layout.is_none() {
+            vec![&self.decoder_note, &self.scaler_note]
         } else {
-            None
+            vec![]
         };
+        let notes: Vec<&str> = decoding_notes
+            .into_iter()
+            .chain([&engine_note])
+            .filter_map(|note| note.as_deref())
+            .collect();
+        self.detail = (!notes.is_empty()).then(|| notes.join("; "));
         if self.moving {
             self.state = BindingState::Settling;
             self.clear_layer(OBJECTS);
@@ -1018,9 +1026,13 @@ impl Run {
         }
         self.last_ms = Some(now_ms);
         let thresholds = self.settings.thresholds(&self.model.classes);
+        let started = Instant::now();
         let found = self
             .model
             .detect_classes(&pixels, width, height, &thresholds);
+        if found.is_ok() {
+            self.times.add(started.elapsed());
+        }
         self.detected(now_ms, found);
     }
 
@@ -1164,9 +1176,13 @@ impl Run {
         if self.decoder.is_none() && self.state == BindingState::Running {
             self.state = BindingState::Waiting;
         }
+        // Where the model runs and how fast, between the decoder and the
+        // scaling words (the apps read the scaling words from the end).
+        let inference = self.model.engine().words(self.times.average());
         let decoder = if self.raw_layout.is_some() {
-            Some(scaling::status_line(
+            Some(engine::status_line(
                 "NeuroWatch's pictures (no decoding here)",
+                &inference,
                 false,
             ))
         } else {
@@ -1174,8 +1190,9 @@ impl Run {
                 .as_ref()
                 .and_then(|d| d.name.lock().ok().and_then(|name| name.clone()))
                 .map(|name| {
-                    scaling::status_line(
+                    engine::status_line(
                         &decoding::status_text(&name, self.decoder_note.as_deref()),
+                        &inference,
                         self.current_scaler.is_some(),
                     )
                 })
