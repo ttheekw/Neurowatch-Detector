@@ -27,7 +27,8 @@ Usage: nw-detect [--listen ADDRESS] [--identity PATH] [--access-codes PATH] [--m
                         or YOLOX-S, more accurate and slower); its classes are
                         read from the same path ending in .json
   --classes FILE        the model's class file, instead of PATH with .json
-  --device DEVICE       where the model runs: {devices} (default: auto = an
+  --device DEVICE       where the model runs for cameras that leave Run detection
+                        on at Automatic: {devices} (default: auto = an
                         accelerator when an ONNX Runtime library is found and
                         works, else the CPU). Anything but cpu runs through
                         ONNX Runtime; one that cannot be used leaves detection
@@ -247,7 +248,10 @@ fn parse_threads(value: &str) -> anyhow::Result<usize> {
     let threads: usize = value
         .parse()
         .map_err(|_| anyhow::anyhow!("--threads needs a whole number, not {value:?}"))?;
-    anyhow::ensure!(threads <= 64, "--threads: at most 64");
+    anyhow::ensure!(
+        threads <= nw_detect::detector::MAX_THREADS,
+        "--threads: at most 64"
+    );
     Ok(threads)
 }
 

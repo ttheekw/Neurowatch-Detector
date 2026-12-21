@@ -1,5 +1,6 @@
 //! What this plugin tells NeuroWatch about itself.
 use crate::classes::ClassList;
+use crate::engine::Device;
 use nw_analytics_protocol::{
     messages::{
         Codec, EventKindInfo, Manifest, MediaRequest, OverlayLayer, StreamChoice, VideoRequest,
@@ -79,6 +80,32 @@ pub fn manifest_for(classes: &ClassList) -> Manifest {
     }
 }
 
+/// A device's name in the form; Automatic names what the plugin was told to
+/// use when it was started, if anything.
+fn device_label(device: Device, started_on: Device) -> String {
+    match (device, started_on) {
+        (Device::Auto, Device::Auto) => device.label().into(),
+        (Device::Auto, started_on) => format!("{} ({})", device.label(), started_on.shown()),
+        _ => device.label().into(),
+    }
+}
+
+/// `runtime`: an ONNX Runtime library is there.
+fn device_description(runtime: bool) -> String {
+    let mut text = String::from("What runs the detection model for this camera.");
+    if Device::offers().any(|device| !matches!(device, Device::Auto | Device::Cpu)) {
+        text.push_str(
+            " A graphics card or other accelerator needs ONNX Runtime and its own driver on the \
+             plugin's computer. One that cannot be used leaves detection on the CPU, and the \
+             status says why.",
+        );
+        if !runtime {
+            text.push_str(" ONNX Runtime was not found there.");
+        }
+    }
+    text
+}
+
 /// JSON Schema of a binding's settings (`crate::settings::DetectSettings`).
 fn config_schema(classes: &ClassList) -> serde_json::Value {
     let point = json!({"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -106,12 +133,22 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
     let class_list = json!({"type": "array", "uniqueItems": true,
                             "items": {"enum": ids, "x-nw-labels": labels}});
     let include = json!(["include"]);
+    let (started_on, runtime) = crate::detector::started_with();
+    let devices: Vec<&str> = Device::choices();
+    let device_labels: serde_json::Map<String, serde_json::Value> = Device::offers()
+        .map(|device| {
+            (
+                device.id().to_owned(),
+                json!(device_label(device, started_on)),
+            )
+        })
+        .collect();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         // The order the settings form shows them in (JSON objects lose theirs).
         "x-nw-order": ["classes", "alert_classes", "min_duration_sec", "cooldown_sec",
-                       "stationary_after_sec", "zones", "analysis_fps", "low_cpu", "decoder"],
+                       "stationary_after_sec", "zones", "analysis_fps", "low_cpu", "device", "threads", "decoder"],
         "properties": {
             "classes": {
                 "type": "array", "x-nw-widget": "nw:classes", "uniqueItems": true,
@@ -187,6 +224,16 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                              "description": "More catches quick visits and uses more processing. Two is enough for people walking past."},
             "low_cpu": {"type": "boolean", "default": false, "title": "Keyframes only (low CPU)",
                         "description": "Looks at about one picture every one or two seconds. Uses far less processing, and can miss quick visits."},
+            "device": {
+                "enum": devices, "default": "auto", "x-nw-labels": device_labels,
+                "title": "Run detection on",
+                "description": device_description(runtime)
+            },
+            "threads": {
+                "type": "integer", "minimum": 0, "maximum": crate::detector::cores(), "default": 0,
+                "title": "Processor threads",
+                "description": "How many processor threads look at one picture while detection runs on the CPU. 0: as the plugin was started, normally one. More can help a larger model; the built-in one gains little."
+            },
             "decoder": {
                 "enum": decoder_values, "default": "auto", "x-nw-labels": decoder_labels,
                 "x-nw-widget": "nw:decoder",
@@ -312,6 +359,38 @@ mod tests {
         let settings = crate::settings::validate(&serde_json::json!({}), &classes).unwrap();
         assert_eq!(settings.classes[0].confirm, 70);
         assert_eq!(settings.alert_classes, ["person", "car"]);
+    }
+
+    #[test]
+    fn where_detection_runs_is_in_the_form_with_what_this_system_offers() {
+        let schema = config_schema(&crate::classes::ClassList::built_in().unwrap());
+        let device = &schema["properties"]["device"];
+        assert_eq!(device["enum"], json!(Device::choices()));
+        assert_eq!(device["default"], "auto");
+        assert_eq!(device["x-nw-labels"]["cpu"], "CPU");
+        for id in Device::choices() {
+            assert!(device["x-nw-labels"][id].is_string(), "{id}");
+        }
+        let threads = &schema["properties"]["threads"];
+        assert_eq!(
+            (&threads["minimum"], &threads["default"]),
+            (&json!(0), &json!(0))
+        );
+        assert!(threads["maximum"]
+            .as_u64()
+            .is_some_and(|n| (1..=64).contains(&n)));
+        // Every setting has its place in the form.
+        let order = schema["x-nw-order"].as_array().unwrap();
+        for key in schema["properties"].as_object().unwrap().keys() {
+            assert!(order.contains(&json!(key)), "{key}");
+        }
+        assert_eq!(device_label(Device::Auto, Device::Cuda), "Automatic (CUDA)");
+        assert_eq!(device_label(Device::Cpu, Device::Cuda), "CPU");
+        assert_eq!(
+            device_description(false).contains("not found"),
+            Device::choices().len() > 2
+        );
+        assert!(!device_description(true).contains("not found"));
     }
 
     /// Documents CURRENT behaviour, not a decided one: Detector asks for a

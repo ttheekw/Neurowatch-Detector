@@ -122,6 +122,8 @@ impl Worker {
         events: Arc<AtomicU64>,
         out: Arc<dyn Sender>,
     ) -> std::io::Result<Self> {
+        // The process's model, there from the start; the camera's own choice
+        // of device and threads is made on its thread, where it may take a moment.
         let model = detector::shared().map_err(std::io::Error::other)?;
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let lost = Arc::new(AtomicBool::new(false));
@@ -131,6 +133,7 @@ impl Worker {
                 .name(format!("detect-{camera}"))
                 .spawn(move || {
                     let mut run = Run::new(binding, settings, model, events, out);
+                    run.choose_model(false);
                     run.serve(&rx, &lost);
                     run.finish_activity();
                 })?
@@ -589,6 +592,8 @@ struct Run {
     reported: Instant,
     /// How long detection took on the last pictures, for the status.
     times: InferenceTimes,
+    /// The device they were taken on.
+    timed_on: engine::Device,
 }
 
 impl Run {
@@ -639,6 +644,7 @@ impl Run {
             fps: 0.0,
             reported: now - STATUS_EVERY,
             times: InferenceTimes::default(),
+            timed_on: engine::Device::Cpu,
         }
     }
 
@@ -701,6 +707,7 @@ impl Run {
                 let decoder_changed = settings.decoder != self.settings.decoder;
                 let rate_changed = settings.analysis_fps != self.settings.analysis_fps;
                 self.settings = settings;
+                self.choose_model(true);
                 if rate_changed {
                     self.restart();
                 }
@@ -723,6 +730,18 @@ impl Run {
                 self.reset_detection();
             }
         }
+    }
+
+    /// Run the model as the settings ask. `again`: they were just saved, so
+    /// an accelerator that failed is tried again.
+    fn choose_model(&mut self, again: bool) {
+        match detector::for_camera(&self.settings, again) {
+            Ok(model) => self.model = model,
+            Err(error) => {
+                tracing::warn!(binding = self.binding, %error, "The model stays as it was running")
+            }
+        }
+        self.times.clear();
     }
 
     fn source(&mut self) {
@@ -811,9 +830,16 @@ impl Run {
                 );
                 return;
             };
+            let board_note = decoding::h265_board_note(
+                self.settings.decoder,
+                format.codec,
+                &pick,
+                &self.failed_decoders,
+                decoding::board(),
+            );
             self.decoder_note = match (self.gave_up, pick.note) {
                 (Some(element), _) => Some(decoding::gave_up_note(element, !pick.hardware)),
-                (None, note) => note,
+                (None, note) => board_note.or(note),
             };
             let gpu = if pick.hardware {
                 scaling::plan(
@@ -1030,7 +1056,12 @@ impl Run {
         let found = self
             .model
             .detect_classes(&pixels, width, height, &thresholds);
-        if found.is_ok() {
+        let device = self.model.engine().device;
+        if self.timed_on != device {
+            // Loaded, or given up: another device's times say nothing.
+            self.timed_on = device;
+            self.times.clear();
+        } else if found.is_ok() {
             self.times.add(started.elapsed());
         }
         self.detected(now_ms, found);

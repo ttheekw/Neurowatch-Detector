@@ -10,12 +10,14 @@
 //! Nothing here stops detection: a runtime that is missing, a device that
 //! cannot be used, or one whose answers differ from tract's leaves the model
 //! on tract, and the camera's status says why ([`Fallback`]).
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Where the model runs (`--device`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Where the model runs (`--device`, and `device` in a camera's settings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Device {
     /// An accelerator ONNX Runtime can use (CUDA, else DirectML on Windows)
     /// when an ONNX Runtime library is found, else the CPU: without one,
@@ -68,6 +70,18 @@ impl Device {
         }
     }
 
+    /// Its name in the settings form.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Cpu => "CPU",
+            Self::Cuda => "NVIDIA GPU (CUDA)",
+            Self::TensorRt => "NVIDIA GPU (TensorRT)",
+            Self::OpenVino => "Intel GPU, NPU or CPU (OpenVINO)",
+            Self::DirectMl => "Graphics card (DirectML)",
+        }
+    }
+
     /// Whether this build offers it on this platform (ONNX Runtime ships
     /// each provider only for some).
     pub fn offered(self) -> bool {
@@ -95,11 +109,12 @@ impl Device {
 
     /// The `--device` words this build offers here.
     pub fn choices() -> Vec<&'static str> {
-        Self::ALL
-            .into_iter()
-            .filter(|device| device.offered())
-            .map(Self::id)
-            .collect()
+        Self::offers().map(Self::id).collect()
+    }
+
+    /// What this build offers here, in the order it is shown.
+    pub fn offers() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(|device| device.offered())
     }
 
     /// What [`Device::Auto`] tries, in order, before the CPU. TensorRT is
@@ -177,13 +192,16 @@ impl Fallback {
 pub struct EngineStatus {
     /// The device the model runs on ([`Device::Cpu`]: tract).
     pub device: Device,
+    /// The accelerator being loaded; the CPU detects until it is ready.
+    pub starting: Option<Device>,
     /// Set when an accelerator was asked for and is not used.
     pub fallback: Option<Fallback>,
 }
 
 impl EngineStatus {
     /// The status words: `CPU detection 40 ms/picture`, with
-    /// ` (CUDA failed)` when the accelerator asked for is not used.
+    /// ` (CUDA failed)` when the accelerator asked for is not used and
+    /// ` (CUDA starting)` while it loads.
     pub fn words(&self, average: Option<Duration>) -> String {
         let mut words = format!("{} detection", self.device.shown());
         if let Some(average) = average {
@@ -192,6 +210,8 @@ impl EngineStatus {
         }
         if let Some(fallback) = &self.fallback {
             words.push_str(&format!(" ({})", fallback.short));
+        } else if let Some(device) = self.starting {
+            words.push_str(&format!(" ({} starting)", device.shown()));
         }
         words
     }
@@ -297,6 +317,54 @@ pub fn tract_executor(
 pub(crate) use accelerated::on_cpu;
 #[cfg(feature = "onnxruntime")]
 pub use accelerated::{accelerate, gpu_advice, runtime_candidates, OrtRunner, NOT_FOUND};
+#[cfg(not(feature = "onnxruntime"))]
+pub use unaccelerated::{accelerate, OrtRunner};
+
+/// Whether an ONNX Runtime library is where this build looks for one (not
+/// whether it loads: only using it says that).
+pub fn runtime_present(asked: Option<&std::path::Path>) -> bool {
+    #[cfg(feature = "onnxruntime")]
+    return runtime_candidates(asked).iter().any(|path| path.is_file());
+    #[cfg(not(feature = "onnxruntime"))]
+    {
+        let _ = asked;
+        false
+    }
+}
+
+/// A build without ONNX Runtime: the model only ever runs on tract.
+#[cfg(not(feature = "onnxruntime"))]
+mod unaccelerated {
+    use super::{Decode, Device, EngineOptions, Fallback};
+
+    /// Never made.
+    pub enum OrtRunner {}
+
+    impl OrtRunner {
+        pub fn device(&self) -> Device {
+            match *self {}
+        }
+
+        pub fn library(&self) -> &str {
+            match *self {}
+        }
+
+        pub fn run<R>(&self, _: &[f32], _: usize, _: Decode<'_, R>) -> anyhow::Result<R> {
+            match *self {}
+        }
+    }
+
+    pub fn accelerate(_: &[u8], options: &EngineOptions) -> Result<Option<OrtRunner>, Fallback> {
+        match options.device.candidates().first() {
+            None => Ok(None),
+            Some(&wanted) => Err(Fallback::new(
+                wanted,
+                format!("no {}", wanted.shown()),
+                "this build has no ONNX Runtime support",
+            )),
+        }
+    }
+}
 
 #[cfg(feature = "onnxruntime")]
 mod accelerated {
@@ -336,6 +404,16 @@ mod accelerated {
     }
 
     impl OrtRunner {
+        /// Where it runs.
+        pub fn device(&self) -> Device {
+            self.device
+        }
+
+        /// The library it came from, for `--check`.
+        pub fn library(&self) -> &str {
+            &self.library
+        }
+
         /// Run one `[1, 3, size, size]` input; `decode` reads the first output
         /// (its shape, its values).
         pub fn run<R>(
@@ -690,6 +768,17 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_value_is_the_word_the_command_line_takes() {
+        for device in Device::ALL {
+            assert_eq!(serde_json::json!(device), device.id());
+            assert_eq!(
+                serde_json::from_value::<Device>(serde_json::json!(device.id())).unwrap(),
+                device
+            );
+        }
+    }
+
+    #[test]
     fn only_what_the_platform_has_is_offered() {
         assert_eq!(
             "directml".parse::<Device>().is_ok(),
@@ -711,6 +800,7 @@ mod tests {
     fn the_status_says_where_and_how_fast() {
         let cpu = EngineStatus {
             device: Device::Cpu,
+            starting: None,
             fallback: None,
         };
         assert_eq!(cpu.words(None), "CPU detection");
@@ -722,8 +812,17 @@ mod tests {
             cpu.words(Some(Duration::from_micros(300))),
             "CPU detection 1 ms/picture"
         );
+        let starting = EngineStatus {
+            starting: Some(Device::TensorRt),
+            ..cpu.clone()
+        };
+        assert_eq!(
+            starting.words(Some(Duration::from_millis(41))),
+            "CPU detection 41 ms/picture (TensorRT starting)"
+        );
         let fallen = EngineStatus {
             device: Device::Cpu,
+            starting: None,
             fallback: Some(Fallback::new(Device::Cuda, "CUDA failed", "no GPU")),
         };
         assert_eq!(

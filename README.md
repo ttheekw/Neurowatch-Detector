@@ -85,7 +85,8 @@ in Ubuntu 22.04, Debian 12/13 and Fedora containers; 64-bit Raspberry Pi OS (boo
 tried on a Pi. For a camera's **V4L2 (ARM boards)** decoder the Linux packages carry GStreamer's V4L2
 decoders: the stateful `v4l2h264dec`/`v4l2h265dec` (a Raspberry Pi 4's H.264), and the stateless
 `v4l2slh264dec`/`v4l2slh265dec` (a Pi 4's or Pi 5's H.265) when the bundled GStreamer was built with them
-(`--check` lists the ones found).
+(`--check` lists the ones found). The releases' GStreamer has no stateless ones yet, so a Raspberry Pi 4 or 5
+decodes H.265 on the CPU, and the camera's status says so: H.264 uses less of the processor.
 
 ### Install
 
@@ -284,6 +285,8 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 | Stationary after | 10 s | An object that has not moved this long no longer starts or keeps an event (0: never) |
 | Pictures analysed per second | 2 | More catches quick visits and uses more processor |
 | Keyframes only (low CPU) | off | About one picture every one or two seconds |
+| Run detection on | Automatic | What runs the model for this camera: the CPU, an NVIDIA GPU (CUDA or TensorRT), Intel hardware (OpenVINO) or a graphics card on Windows (DirectML); see [Where the model runs](#where-the-model-runs). One that cannot be used leaves detection on the CPU, and the status says why |
+| Processor threads | 0 | How many threads look at one picture on the CPU (0: as the plugin was started, normally one) |
 | Video decoder | Automatic | Hardware decoders first, falling back to the CPU |
 | Watched areas | whole picture | Watched and ignored areas; an object is where it stands (the middle of its box's bottom edge). Per watched area: which classes it applies to, pictures in a row (3), loitering time, minimum speed (with the real side lengths of a 4-corner area on the ground), and whether events and alerts need it |
 
@@ -327,8 +330,10 @@ objects at about three times the work; see [models/README.md](models/README.md).
 
 ### Where the model runs
 
-`--device` chooses it, or `NW_DETECT_DEVICE` for a copy started without arguments, for every camera
-of this copy. For the installed Linux service: `systemctl --user edit nw-detect`, add
+Each camera's settings choose it (**Run detection on**, in NeuroWatch and in the web portal), at once
+and without a restart: the CPU detects until the device is ready. **Automatic** is what the plugin was
+started with: `--device`, or `NW_DETECT_DEVICE` for a copy started without arguments. Cameras that
+choose the same device share one copy of the model there. For the installed Linux service: `systemctl --user edit nw-detect`, add
 `[Service]` with `Environment=NW_DETECT_DEVICE=cuda ORT_DYLIB_PATH=/path/to/libonnxruntime.so.1`,
 then `systemctl --user restart nw-detect`.
 
@@ -342,17 +347,20 @@ then `systemctl --user restart nw-detect`.
 | `directml` | any DirectX 12 GPU (Windows) | ONNX Runtime's DirectML package |
 
 `--help` lists only the choices the build offers on that platform. Nothing beyond the CPU is
-bundled: ONNX Runtime (1.18 or newer) is loaded when the program starts, from `--onnxruntime PATH`,
+bundled: ONNX Runtime (1.18 or newer) is loaded when a device first needs it, from `--onnxruntime PATH`,
 `ORT_DYLIB_PATH`, or `libonnxruntime.so.1` / `onnxruntime.dll` beside the program or in an
 `onnxruntime/lib` folder beside its `bin/`. Before the accelerator is used, its answers on a test
 picture are compared with the CPU's. **Detection never stops for it:** when ONNX Runtime or the
 device cannot be loaded, its answers differ, or it fails three pictures in a row, detection carries
 on on the CPU, the camera's status says so (`CPU detection 40 ms/picture (CUDA failed)`), and
 the reason and what to do (for example "no NVIDIA driver, or one too old for CUDA 12") are in the
-log, the status detail and `--check`. ONNX Runtime's answers have been compared with tract's on its
+log, on the camera's page in NeuroWatch and the portal, and in `--check`. Saving the camera's settings tries
+the device again. The library's path is not a setting in the apps, so nobody who can only change settings
+can make the plugin load a file. ONNX Runtime's answers have been compared with tract's on its
 CPU provider; the accelerators themselves have not been tried on real hardware yet.
 
-`--threads N` (or `NW_DETECT_THREADS`) sets how many threads work on one picture: tract's matrix
+**Processor threads** in a camera's settings (or `--threads N`, `NW_DETECT_THREADS`, where it is 0) sets how
+many threads work on one picture: tract's matrix
 products on the CPU, or ONNX Runtime's CPU operators. The default is one thread on the CPU (as
 before; each camera has its own) and ONNX Runtime's own choice. The built-in model is small and gains
 little: on an 8-thread laptop busy with other work two threads took about a sixth off a picture's time

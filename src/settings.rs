@@ -174,6 +174,11 @@ pub struct DetectSettings {
     /// What decodes the camera's video (Automatic: the first hardware decoder
     /// that works here, else the CPU).
     pub decoder: crate::decoding::DecoderChoice,
+    /// Where the model runs for this camera (Automatic: as the plugin was
+    /// started). One that cannot be used leaves it on the CPU.
+    pub device: crate::engine::Device,
+    /// CPU threads for one picture (0: as the plugin was started).
+    pub threads: u8,
     /// Include and exclude zones. An object counts where it stands: the
     /// middle of its box's bottom edge.
     #[serde(deserialize_with = "deserialize_zones")]
@@ -197,6 +202,8 @@ impl Default for DetectSettings {
             analysis_fps: 2,
             low_cpu: false,
             decoder: crate::decoding::DecoderChoice::default(),
+            device: crate::engine::Device::default(),
+            threads: 0,
             zones: vec![],
         }
     }
@@ -426,6 +433,9 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
     {
         return Err("Analysis must be 1–10 pictures a second, ends after 0–600 seconds and minimum duration 0–60 seconds".into());
     }
+    if usize::from(settings.threads) > crate::detector::MAX_THREADS {
+        return Err("Processor threads must be 0–64".into());
+    }
     if let Some(raw) = value.get("zones") {
         let zones: Vec<Zone> =
             serde_json::from_value(raw.clone()).map_err(|_| "Invalid zones".to_owned())?;
@@ -512,6 +522,20 @@ mod tests {
         assert!(bad(json!({"classes": [{"id": "dog"}, {"id": "dog"}]})));
         assert!(bad(json!({"analysis_fps": 0})));
         assert!(!bad(json!({"classes": []})));
+    }
+
+    #[test]
+    fn where_the_model_runs_is_a_setting_of_each_camera() {
+        use crate::engine::Device;
+        let settings = validate(&json!({}), &classes()).unwrap();
+        assert_eq!((settings.device, settings.threads), (Device::Auto, 0));
+        let settings = validate(&json!({"device": "cuda", "threads": 4}), &classes()).unwrap();
+        assert_eq!((settings.device, settings.threads), (Device::Cuda, 4));
+        // One this system lacks is kept: the camera runs on the CPU, saying so.
+        assert!(validate(&json!({"device": "directml"}), &classes()).is_ok());
+        assert!(validate(&json!({"device": "abacus"}), &classes()).is_err());
+        assert!(validate(&json!({"threads": 65}), &classes()).is_err());
+        assert!(validate(&json!({"threads": -1}), &classes()).is_err());
     }
 
     #[test]
