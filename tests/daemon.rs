@@ -498,6 +498,21 @@ fn requests_are_checked() {
         json!({"binding": 2, "camera": {"id": "c", "name": "C"}, "config": {"low_cpu": true}}),
     );
     assert_eq!(low_cpu.unwrap()["keyframes_only"], true);
+    let (motion_only, _) = node.call(
+        method::ATTACH,
+        json!({"binding": 3, "camera": {"id": "c", "name": "C"}, "config": {"motion_only": true}}),
+    );
+    assert_eq!(motion_only.unwrap()["keyframes_only"], false);
+    let (invalid, _) = node.call(
+        method::VALIDATE_CONFIG,
+        json!({"config": {"motion_only": "true"}}),
+    );
+    assert_eq!(invalid.unwrap()["ok"], false);
+    let (configured, _) = node.call(
+        method::CONFIGURE,
+        json!({"binding": 3, "config": {"motion_only": false}}),
+    );
+    assert!(configured.is_ok());
     let (unknown, _) = node.call(method::CONFIGURE, json!({"binding": 9, "config": {}}));
     assert_eq!(unknown.unwrap_err(), error_code::UNKNOWN_BINDING);
     let (gone, _) = node.call(method::DETACH, json!({"binding": 9, "reason": "x"}));

@@ -171,6 +171,8 @@ pub struct DetectSettings {
     pub analysis_fps: u8,
     /// Analyse keyframes only: far less work, and quick visits may be missed.
     pub low_cpu: bool,
+    /// Save processing on still pictures when there are no objects to follow.
+    pub motion_only: bool,
     /// What decodes the camera's video (Automatic: the first hardware decoder
     /// that works here, else the CPU).
     pub decoder: crate::decoding::DecoderChoice,
@@ -201,6 +203,7 @@ impl Default for DetectSettings {
             cooldown_sec: 10.0,
             analysis_fps: 2,
             low_cpu: false,
+            motion_only: false,
             decoder: crate::decoding::DecoderChoice::default(),
             device: crate::engine::Device::default(),
             threads: 0,
@@ -494,6 +497,7 @@ mod tests {
     #[test]
     fn missing_fields_take_their_defaults() {
         let settings = validate(&json!({}), &classes()).unwrap();
+        assert!(!settings.motion_only);
         assert_eq!(ids(&settings), vec![("person", 50), ("car", 50)]);
         assert_eq!(
             DetectSettings {
@@ -502,6 +506,20 @@ mod tests {
             },
             DetectSettings::default()
         );
+    }
+
+    #[test]
+    fn motion_only_is_an_optional_boolean_of_each_camera() {
+        for enabled in [false, true] {
+            let settings = validate(&json!({"motion_only": enabled}), &classes()).unwrap();
+            assert_eq!(settings.motion_only, enabled);
+            assert_eq!(
+                serde_json::to_value(settings).unwrap()["motion_only"],
+                enabled
+            );
+        }
+        assert!(validate(&json!({"motion_only": "true"}), &classes()).is_err());
+        assert!(validate(&json!({"motion_only": 1}), &classes()).is_err());
     }
 
     #[test]

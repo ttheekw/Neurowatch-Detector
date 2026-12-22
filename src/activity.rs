@@ -74,6 +74,11 @@ impl Activity {
         }
     }
 
+    /// Whether there are no pending or open events.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
     /// Open events of `kind`.
     pub fn open_of(&self, kind: &str) -> usize {
         self.tracks
