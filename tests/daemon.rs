@@ -505,6 +505,132 @@ fn requests_are_checked() {
 }
 
 #[test]
+fn watched_area_box_sizes_are_offered_and_checked_by_the_daemon() {
+    let mut node = Node::connect();
+    let manifest = hello(&mut node);
+    let area = &manifest["config_schema"]["properties"]["zones"]["items"];
+    let limits = &area["properties"]["size_limits"];
+    assert_eq!(limits["x-nw-zone-kinds"], json!(["include"]));
+    assert_eq!(limits["default"], json!([]));
+    assert_eq!(
+        limits["items"]["properties"]["id"]["x-nw-labels"]["person"],
+        "Person"
+    );
+    let mut config = json!({"classes": [{"id": "person", "min_size": 2}],
+        "zones": [{"id": "gate", "points": [[0, 0], [1, 0], [1, 1], [0, 1]],
+                   "size_limits": [{"id": "person", "min_size": 0.5, "max_size": 1.5}]}]});
+    let validate = |node: &mut Node, config: &Value| {
+        node.call(method::VALIDATE_CONFIG, json!({"config": config}))
+            .0
+            .unwrap()["ok"]
+            == true
+    };
+    assert!(validate(&mut node, &config));
+    node.call(
+        method::ATTACH,
+        json!({"binding": 1, "camera": {"id": "gate", "name": "Gate"}, "config": config}),
+    )
+    .0
+    .unwrap();
+    for limits in [
+        json!([{"id": "person"}, {"id": "person", "min_size": 1}]),
+        json!([{"id": "dragon"}]),
+        json!([{"id": "person", "min_size": 3, "max_size": 2}]),
+        json!([{"id": "person", "min_size": -1}]),
+        json!([{"id": "person", "max_size": 101}]),
+    ] {
+        config["zones"][0]["size_limits"] = limits;
+        assert!(!validate(&mut node, &config));
+        let (bad, _) = node.call(method::CONFIGURE, json!({"binding": 1, "config": config}));
+        assert_eq!(bad.unwrap_err(), error_code::INVALID_CONFIG);
+    }
+    config["zones"][0]["size_limits"] = json!([]);
+    assert!(validate(&mut node, &config));
+    config["zones"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("size_limits");
+    assert!(validate(&mut node, &config));
+    node.call(method::CONFIGURE, json!({"binding": 1, "config": config}))
+        .0
+        .unwrap();
+}
+
+#[test]
+fn area_box_sizes_decide_which_detections_become_events() {
+    use nw_detect::{
+        activity::{Action, Activity},
+        classes::ClassList,
+        detector::{keep, Detection},
+        objects::Objects,
+        settings::validate,
+    };
+    let config = json!({
+        "classes": [{"id": "person", "min_size": 2, "max_size": 4}],
+        "min_duration_sec": 0, "cooldown_sec": 1,
+        "zones": [
+            {"id": "gate", "points": [[0, 0], [0.4, 0], [0.4, 1], [0, 1]],
+             "size_limits": [{"id": "person", "min_size": 0.5, "max_size": 2}]},
+            {"id": "drive", "points": [[0.6, 0], [1, 0], [1, 1], [0.6, 1]],
+             "size_limits": [{"id": "person", "min_size": 4, "max_size": 10}]}
+        ]
+    });
+    let settings = validate(&config, &ClassList::built_in().unwrap()).unwrap();
+    let mut objects = Objects::new();
+    let mut activity = Activity::new(&settings);
+    let person = |x, w| Detection {
+        class: 0,
+        id: "person".into(),
+        label: "Person".into(),
+        score: 0.9,
+        rect: [x, 0.2, w, 0.25],
+    };
+    // 1% at the gate, 5% on the drive: both outside the camera's size
+    // limits. A 3% box on the drive passes the camera but cannot enter the area.
+    let found = vec![person(0.1, 0.04), person(0.7, 0.2), person(0.6, 0.12)];
+    let kept = keep(found, &settings);
+    assert_eq!(kept.len(), 3);
+    for now in [0, 500] {
+        objects.observe(&kept, &settings, now);
+        assert!(activity
+            .observe(&objects.presence(&settings, now), now)
+            .is_empty());
+    }
+    objects.observe(&kept, &settings, 1000);
+    let present = objects.presence(&settings, 1000);
+    assert_eq!(present.len(), 2);
+    assert_eq!(present[0].zones, ["gate"]);
+    assert_eq!(present[1].zones, ["drive"]);
+    let actions = activity.observe(&present, 1000);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Start { alert: true, .. }))
+            .count(),
+        2
+    );
+    assert_eq!(activity.open_of("person"), 2);
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::Update { zones, .. } if zones == &["gate"])));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::Update { zones, .. } if zones == &["drive"])));
+    // The same small box outside the gate is no longer kept.
+    let kept = keep(vec![person(0.45, 0.04)], &settings);
+    assert!(kept.is_empty());
+    objects.observe(&kept, &settings, 2000);
+    let actions = activity.observe(&objects.presence(&settings, 2000), 2000);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::End { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn local_desktop_pictures_prove_locality_and_keep_capture_identity() {
     use nw_analytics_sdk::{
         local::write_descriptor,

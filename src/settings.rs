@@ -26,6 +26,9 @@ pub struct Zone {
     /// The classes this area applies to; empty: every class.
     #[serde(default)]
     pub classes: Vec<String>,
+    /// Box sizes for individual classes in this area, overriding the camera's.
+    #[serde(default)]
+    pub size_limits: Vec<SizeLimit>,
     /// Pictures in a row an object must stand in it to be in it.
     #[serde(default = "default_frames")]
     pub frames: u8,
@@ -72,6 +75,14 @@ impl Zone {
         self.classes.is_empty() || self.classes.iter().any(|c| c == class)
     }
 
+    /// Whether a box has an allowed size in this area.
+    pub fn fits_size(&self, choice: &ClassChoice, rect: [f32; 4]) -> bool {
+        match self.size_limits.iter().find(|limit| limit.id == choice.id) {
+            Some(limit) => fits_size(rect, limit.min_size, limit.max_size),
+            None => choice.fits_size(rect),
+        }
+    }
+
     /// Even-odd test of a normalised point.
     pub fn contains(&self, x: f32, y: f32) -> bool {
         let mut inside = false;
@@ -86,6 +97,16 @@ impl Zone {
         }
         inside
     }
+}
+
+/// The smallest and largest box of one class in a watched area.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SizeLimit {
+    pub id: String,
+    #[serde(default)]
+    pub min_size: f32,
+    #[serde(default = "default_max_size")]
+    pub max_size: f32,
 }
 
 /// One class a binding reports.
@@ -143,17 +164,26 @@ impl ClassChoice {
 
     /// Whether a box `[x, y, w, h]` (normalised) has an allowed size and shape.
     pub fn fits(&self, rect: [f32; 4]) -> bool {
-        let size = rect[2] * rect[3] * 100.0;
+        self.fits_size(rect) && self.fits_shape(rect)
+    }
+
+    pub fn fits_size(&self, rect: [f32; 4]) -> bool {
+        fits_size(rect, self.min_size, self.max_size)
+    }
+
+    pub fn fits_shape(&self, rect: [f32; 4]) -> bool {
         let ratio = if rect[3] > 0.0 {
             rect[2] / rect[3]
         } else {
             f32::INFINITY
         };
-        size >= self.min_size
-            && size <= self.max_size
-            && ratio >= self.min_ratio
-            && (self.max_ratio >= MAX_RATIO || ratio <= self.max_ratio)
+        ratio >= self.min_ratio && (self.max_ratio >= MAX_RATIO || ratio <= self.max_ratio)
     }
+}
+
+fn fits_size(rect: [f32; 4], min_size: f32, max_size: f32) -> bool {
+    let size = rect[2] * rect[3] * 100.0;
+    size >= min_size && size <= max_size
 }
 
 /// Fields left out take their defaults, so a client may send only what it sets.
@@ -469,6 +499,27 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
             if let Some(unknown) = zone.classes.iter().find(|id| classes.find(id).is_none()) {
                 return Err(format!("{}: unknown class {unknown:?}", zone.id));
             }
+            let mut ids = std::collections::HashSet::new();
+            for limit in &zone.size_limits {
+                if classes.find(&limit.id).is_none() {
+                    return Err(format!("{}: unknown class {:?}", zone.id, limit.id));
+                }
+                if !ids.insert(&limit.id) {
+                    return Err(format!(
+                        "{}: size limits for class {:?} are set twice",
+                        zone.id, limit.id
+                    ));
+                }
+                if !(0.0..=100.0).contains(&limit.min_size)
+                    || !(0.0..=100.0).contains(&limit.max_size)
+                    || limit.min_size > limit.max_size
+                {
+                    return Err(format!(
+                        "{}: {} size must be 0–100%, smallest at most largest",
+                        zone.id, limit.id
+                    ));
+                }
+            }
         }
     }
     Ok(settings)
@@ -610,5 +661,61 @@ mod tests {
             &classes()
         )
         .is_err());
+    }
+
+    #[test]
+    fn each_area_can_choose_its_own_box_sizes_for_each_class() {
+        let list = classes();
+        let mut zone = json!({"id": "gate", "points": [[0, 0], [1, 0], [1, 1]]});
+        let read = |zone| validate(&json!({"zones": [zone]}), &list).unwrap();
+        let absent = read(zone.clone());
+        zone["size_limits"] = json!([]);
+        assert_eq!(read(zone.clone()), absent);
+        zone["size_limits"] = json!([
+            {"id": "person", "min_size": 0.5, "max_size": 2.0},
+            {"id": "car"},
+            {"id": "dog", "min_size": 100.0},
+            {"id": "cat", "max_size": 0.0}
+        ]);
+        let settings = read(zone);
+        let limits = &settings.zones[0].size_limits;
+        assert_eq!(
+            limits
+                .iter()
+                .map(|l| (l.id.as_str(), l.min_size, l.max_size))
+                .collect::<Vec<_>>(),
+            [
+                ("person", 0.5, 2.0),
+                ("car", 0.0, 100.0),
+                ("dog", 100.0, 100.0),
+                ("cat", 0.0, 0.0)
+            ]
+        );
+        assert_eq!(
+            validate(&serde_json::to_value(&settings).unwrap(), &list).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn invalid_area_box_sizes_are_refused() {
+        let list = classes();
+        for limits in [
+            json!([{"id": "person"}, {"id": "person", "min_size": 2}]),
+            json!([{"id": "dragon"}]),
+            json!([{"id": "person", "min_size": 3, "max_size": 2}]),
+            json!([{"id": "person", "min_size": -0.5}]),
+            json!([{"id": "person", "max_size": -0.5}]),
+            json!([{"id": "person", "min_size": 101}]),
+            json!([{"id": "person", "max_size": 101}]),
+            json!([{"id": "person", "max_size": "large"}]),
+            json!([{"min_size": 2}]),
+            json!(null),
+            json!({"id": "person"}),
+        ] {
+            let config = json!({"zones": [{"id": "gate", "points": [[0, 0], [1, 0], [1, 1]],
+                                         "size_limits": limits}]});
+            assert!(validate(&config, &list).is_err(), "{limits}");
+        }
     }
 }
