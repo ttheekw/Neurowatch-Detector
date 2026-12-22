@@ -28,6 +28,8 @@ pub enum Action {
     Update {
         event: u64,
         peak: f32,
+        /// The analysed picture `peak` was measured on, when it was known.
+        peak_seq: Option<u64>,
         bbox: Option<[f32; 4]>,
         zones: Vec<String>,
         alert: bool,
@@ -50,6 +52,8 @@ struct Track {
     last_seen_ms: i64,
     updated_ms: i64,
     peak: f32,
+    /// The picture where `peak` was first reached, when it was known.
+    peak_seq: Option<u64>,
     bbox: Option<[f32; 4]>,
     zones: BTreeSet<String>,
     alert: bool,
@@ -82,8 +86,8 @@ impl Activity {
             .count()
     }
 
-    /// One analysed picture: its counting objects.
-    pub fn observe(&mut self, present: &[Presence], now_ms: i64) -> Vec<Action> {
+    /// One analysed picture (`seq`, when known): its counting objects.
+    pub fn observe(&mut self, present: &[Presence], now_ms: i64, seq: Option<u64>) -> Vec<Action> {
         let mut actions = Vec::new();
         let mut seen: BTreeSet<u64> = BTreeSet::new();
         for presence in present {
@@ -96,7 +100,14 @@ impl Activity {
             track.object = presence.object;
             track.rect = presence.rect;
             track.last_seen_ms = now_ms;
-            track.peak = track.peak.max(presence.score);
+            // A higher score names its picture; the same score again names
+            // its picture only if the first one was not known.
+            if presence.score > track.peak
+                || (presence.score == track.peak && track.peak_seq.is_none())
+            {
+                track.peak = presence.score;
+                track.peak_seq = seq;
+            }
             track.zones.extend(presence.zones.iter().cloned());
             let upgraded = track.open && presence.alert && !track.alert;
             track.alert |= presence.alert;
@@ -194,6 +205,7 @@ impl Activity {
                 last_seen_ms: now_ms,
                 updated_ms: now_ms,
                 peak: 0.0,
+                peak_seq: None,
                 bbox: None,
                 zones: BTreeSet::new(),
                 alert: false,
@@ -221,6 +233,7 @@ fn update(event: u64, track: &Track) -> Action {
     Action::Update {
         event,
         peak: track.peak,
+        peak_seq: track.peak_seq,
         bbox: track.bbox,
         zones: track.zones.iter().cloned().collect(),
         alert: track.alert,
@@ -285,9 +298,9 @@ mod tests {
     fn an_object_is_reported_after_the_minimum_duration_and_ends_after_the_cooldown() {
         let settings = settings();
         let mut activity = Activity::new(&settings);
-        assert!(activity.observe(&[person(0.6)], 0).is_empty());
-        assert!(activity.observe(&[person(0.7)], 500).is_empty());
-        let started = activity.observe(&[person(0.8)], 1000);
+        assert!(activity.observe(&[person(0.6)], 0, None).is_empty());
+        assert!(activity.observe(&[person(0.7)], 500, None).is_empty());
+        let started = activity.observe(&[person(0.8)], 1000, None);
         assert_eq!(started.len(), 2);
         assert_eq!(
             started[0],
@@ -300,8 +313,8 @@ mod tests {
         );
         assert_eq!(activity.open_of("person"), 1);
         // Out of view, but not for long enough.
-        assert!(activity.observe(&[], 4000).is_empty());
-        let ended = activity.observe(&[], 6000);
+        assert!(activity.observe(&[], 4000, None).is_empty());
+        let ended = activity.observe(&[], 6000, None);
         assert_eq!(ended.last(), Some(&Action::End { event: 1 }));
         assert_eq!(activity.open_of("person"), 0);
     }
@@ -310,10 +323,10 @@ mod tests {
     fn a_glimpse_shorter_than_the_minimum_is_forgotten() {
         let settings = settings();
         let mut activity = Activity::new(&settings);
-        activity.observe(&[person(0.9)], 0);
-        assert!(activity.observe(&[], 3000).is_empty());
+        activity.observe(&[person(0.9)], 0, None);
+        assert!(activity.observe(&[], 3000, None).is_empty());
         // A new sighting starts its own count.
-        assert!(activity.observe(&[person(0.9)], 3500).is_empty());
+        assert!(activity.observe(&[person(0.9)], 3500, None).is_empty());
         assert_eq!(activity.open_of("person"), 0);
     }
 
@@ -332,7 +345,7 @@ mod tests {
                 .filter(|n| (5 * *n as i64..5 * *n as i64 + 8).contains(&step))
                 .map(|n| seen(n + 1, "car", (step - 5 * n as i64) as f32 * 0.1, 0.9, true))
                 .collect();
-            let actions = activity.observe(&present, now);
+            let actions = activity.observe(&present, now, None);
             started.extend(starts(&actions));
             ended.extend(ends(&actions));
         }
@@ -352,6 +365,7 @@ mod tests {
                 seen(2, "person", 0.7, 0.8, true),
             ],
             0,
+            None,
         );
         assert_eq!(starts(&actions), [1, 2]);
         let boxes: Vec<_> = actions
@@ -372,11 +386,11 @@ mod tests {
         let settings = instant();
         let mut activity = Activity::new(&settings);
         assert_eq!(
-            starts(&activity.observe(&[seen(1, "car", 0.3, 0.9, true)], 0)),
+            starts(&activity.observe(&[seen(1, "car", 0.3, 0.9, true)], 0, None)),
             [1]
         );
-        assert!(activity.observe(&[], 2500).is_empty());
-        let again = activity.observe(&[seen(7, "car", 0.32, 0.9, true)], 3000);
+        assert!(activity.observe(&[], 2500, None).is_empty());
+        let again = activity.observe(&[seen(7, "car", 0.32, 0.9, true)], 3000, None);
         assert!(starts(&again).is_empty(), "{again:?}");
         // Elsewhere, or another class: a new event.
         let other = activity.observe(
@@ -386,6 +400,7 @@ mod tests {
                 seen(9, "dog", 0.34, 0.9, false),
             ],
             3500,
+            None,
         );
         assert_eq!(starts(&other), [2, 3]);
         assert_eq!(activity.open_of("car"), 2);
@@ -395,16 +410,16 @@ mod tests {
     fn a_detection_becomes_an_alert_when_its_object_makes_it_one() {
         let settings = instant();
         let mut activity = Activity::new(&settings);
-        let started = activity.observe(&[seen(1, "person", 0.2, 0.8, false)], 0);
+        let started = activity.observe(&[seen(1, "person", 0.2, 0.8, false)], 0, None);
         assert!(matches!(&started[0], Action::Start { alert: false, .. }));
         // Within the update interval, the upgrade is sent at once.
-        let upgraded = activity.observe(&[seen(1, "person", 0.2, 0.8, true)], 500);
+        let upgraded = activity.observe(&[seen(1, "person", 0.2, 0.8, true)], 500, None);
         assert!(
             matches!(upgraded.as_slice(), [Action::Update { alert: true, .. }]),
             "{upgraded:?}"
         );
         // And it stays an alert.
-        let later = activity.observe(&[seen(1, "person", 0.2, 0.8, false)], 3000);
+        let later = activity.observe(&[seen(1, "person", 0.2, 0.8, false)], 3000, None);
         assert!(matches!(
             later.as_slice(),
             [Action::Update { alert: true, .. }]
@@ -415,9 +430,9 @@ mod tests {
     fn an_events_box_is_its_object_where_it_started_not_where_it_went() {
         let settings = instant();
         let mut activity = Activity::new(&settings);
-        activity.observe(&[seen(1, "car", 0.1, 0.9, true)], 0);
+        activity.observe(&[seen(1, "car", 0.1, 0.9, true)], 0, None);
         for (i, x) in [0.15, 0.2, 0.25, 0.3].into_iter().enumerate() {
-            activity.observe(&[seen(1, "car", x, 0.9, true)], 2000 * (i as i64 + 1));
+            activity.observe(&[seen(1, "car", x, 0.9, true)], 2000 * (i as i64 + 1), None);
         }
         let ended = activity.finish();
         let bbox = ended.iter().find_map(|a| match a {
@@ -427,12 +442,77 @@ mod tests {
         assert_eq!(bbox, Some([0.1, 0.2, 0.1, 0.4]));
     }
 
+    /// Each update's score and the picture it names.
+    fn peaks(actions: &[Action]) -> Vec<(f32, Option<u64>)> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Update { peak, peak_seq, .. } => Some((*peak, *peak_seq)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_update_names_the_picture_its_peak_score_was_measured_on() {
+        let settings = instant();
+        let mut activity = Activity::new(&settings);
+        let started = activity.observe(&[person(0.6)], 0, Some(10));
+        assert_eq!(peaks(&started), [(0.6, Some(10))]);
+        assert!(activity.observe(&[person(0.9)], 500, Some(11)).is_empty());
+        // A later, lower score: the update still names the peak's picture.
+        let later = activity.observe(&[person(0.7)], 2000, Some(12));
+        assert_eq!(peaks(&later), [(0.9, Some(11))]);
+        // The peak reached again: its first picture stays.
+        activity.observe(&[person(0.9)], 2500, Some(13));
+        let again = activity.observe(&[person(0.5)], 4000, Some(14));
+        assert_eq!(peaks(&again), [(0.9, Some(11))]);
+        // A higher one moves it.
+        activity.observe(&[person(0.95)], 4500, Some(15));
+        activity.observe(&[person(0.4)], 5000, Some(16));
+        // The final update, on a picture that is not the peak's.
+        let ended = activity.finish();
+        assert_eq!(peaks(&ended), [(0.95, Some(15))]);
+        assert_eq!(ends(&ended), [1]);
+    }
+
+    #[test]
+    fn the_last_update_names_the_peaks_picture_when_the_object_is_gone() {
+        let settings = instant();
+        let mut activity = Activity::new(&settings);
+        activity.observe(&[person(0.8)], 0, Some(1));
+        activity.observe(&[person(0.6)], 500, Some(2));
+        let ended = activity.observe(&[], 6000, Some(3));
+        assert_eq!(peaks(&ended), [(0.8, Some(1))]);
+        assert_eq!(ends(&ended), [1]);
+    }
+
+    #[test]
+    fn a_peak_on_a_picture_not_known_names_none() {
+        let settings = instant();
+        let mut activity = Activity::new(&settings);
+        assert_eq!(
+            peaks(&activity.observe(&[person(0.7)], 0, None)),
+            [(0.7, None)]
+        );
+        // The same score on a known picture names that picture.
+        activity.observe(&[person(0.7)], 500, Some(5));
+        // A higher score on a picture not known: none, not the older one.
+        activity.observe(&[person(0.8)], 1000, None);
+        activity.observe(&[person(0.8)], 1500, None);
+        assert_eq!(peaks(&activity.finish()), [(0.8, None)]);
+        let mut activity = Activity::new(&settings);
+        activity.observe(&[person(0.7)], 0, None);
+        activity.observe(&[person(0.7)], 500, Some(5));
+        assert_eq!(peaks(&activity.finish()), [(0.7, Some(5))]);
+    }
+
     #[test]
     fn extreme_timestamps_do_not_overflow() {
         let settings = settings();
         let mut activity = Activity::new(&settings);
-        activity.observe(&[person(0.6)], i64::MIN);
-        activity.observe(&[person(0.6)], i64::MAX);
-        activity.observe(&[], i64::MAX);
+        activity.observe(&[person(0.6)], i64::MIN, None);
+        activity.observe(&[person(0.6)], i64::MAX, None);
+        activity.observe(&[], i64::MAX, None);
     }
 }

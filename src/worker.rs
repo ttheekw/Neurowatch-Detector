@@ -1075,7 +1075,7 @@ impl Run {
                 let kept = detector::keep(found, &self.settings);
                 self.objects.observe(&kept, &self.settings, now_ms);
                 let present = self.objects.presence(&self.settings, now_ms);
-                let actions = self.activity.observe(&present, now_ms);
+                let actions = self.activity.observe(&present, now_ms, self.picture_seq);
                 self.emit(actions);
                 let drawn = drawing::objects(&self.objects, &self.settings, now_ms);
                 self.draw(OBJECTS, drawn);
@@ -1157,6 +1157,7 @@ impl Run {
                 Action::Update {
                     event: local,
                     peak,
+                    peak_seq,
                     bbox,
                     zones,
                     alert,
@@ -1164,10 +1165,15 @@ impl Run {
                     let Some(event) = self.event.get(&local).copied() else {
                         continue;
                     };
-                    // As `EventUpdate`, with `alert` (see the start above).
+                    // As `EventUpdate`, with `alert` (see the start above) and
+                    // `seq`: the picture `score` (the peak so far) was measured
+                    // on, so the recorder can take the event's picture there.
                     let mut params = serde_json::json!({
                         "binding": self.binding, "event": event, "score": peak, "alert": alert,
                     });
+                    if let Some(seq) = peak_seq {
+                        params["seq"] = seq.into();
+                    }
                     if let Some(bbox) = bbox {
                         params["bbox"] = serde_json::json!(bbox);
                     }
@@ -1795,6 +1801,75 @@ mod fallback_tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn an_update_names_the_picture_of_its_peak_score() {
+        let sent = Arc::new(Sent(Default::default()));
+        let settings = DetectSettings {
+            classes: vec![crate::settings::ClassChoice::new("person", 50)],
+            min_duration_sec: 0.0,
+            ..DetectSettings::default()
+        };
+        let mut run = Run::new(
+            1,
+            settings,
+            detector::shared().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            sent.clone(),
+        );
+        let person = |score: f32| detector::Detection {
+            class: 0,
+            id: "person".into(),
+            label: "Person".into(),
+            score,
+            rect: [0.2, 0.3, 0.1, 0.4],
+        };
+        let picture = |run: &mut Run, at: i64, seq: Option<u64>, score: f32| {
+            run.picture_seq = seq;
+            run.detected(at, Ok(vec![person(score)]));
+        };
+        // Confirmed (the median of 0, 0.8 and 0.75 reaches 70%) on its second
+        // picture, where the event starts.
+        for (step, score) in [0.8, 0.75, 0.95, 0.8, 0.85, 0.6, 0.95, 0.7, 0.7, 0.7]
+            .into_iter()
+            .enumerate()
+        {
+            picture(&mut run, 500 * step as i64, Some(10 + step as u64), score);
+        }
+        // A restart (no picture known now) ends it, after a lower score.
+        picture(&mut run, 5000, Some(20), 0.6);
+        run.restart();
+        let updates = |all: &[(String, serde_json::Value)]| -> Vec<(f64, Option<u64>)> {
+            all.iter()
+                .filter(|(m, _)| m == method::EVENT_UPDATE)
+                .map(|(_, p)| (p["score"].as_f64().unwrap(), p["seq"].as_u64()))
+                .collect()
+        };
+        let all = std::mem::take(&mut *sent.0.lock().unwrap());
+        let start = &all[0];
+        assert_eq!(start.0, method::EVENT_START);
+        assert_eq!(start.1["seq"], 11, "the start keeps its own picture");
+        let peak = 0.95_f32 as f64;
+        assert_eq!(
+            updates(&all),
+            [
+                (0.75_f32 as f64, Some(11)),
+                (peak, Some(12)), // and not the lower picture 15 it went with
+                (peak, Some(12)), // reached again on 16: the first stays
+                (peak, Some(12)), // the last, sent at the end
+            ],
+            "{all:?}"
+        );
+        assert_eq!(all.last().unwrap().0, method::EVENT_END);
+        // Pictures without an identity: no seq, on the start or the updates.
+        for step in 0..3 {
+            picture(&mut run, 10_000 + 500 * step, None, 0.9);
+        }
+        run.finish_activity();
+        let all = sent.0.lock().unwrap().clone();
+        assert!(all.iter().all(|(_, p)| p.get("seq").is_none()), "{all:?}");
+        assert_eq!(updates(&all).len(), 2, "{all:?}");
     }
 
     #[test]
