@@ -243,7 +243,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
             "zones": {
                 "type": "array", "maxItems": 32, "x-nw-widget": "nw:zones",
                 "title": "Watched areas",
-                "description": "Areas to watch or to ignore. An object is where it stands, at the middle of its box's bottom edge. An object standing in an ignored area is ignored. Objects outside the watched areas are still followed and shown greyed; each watched area's own settings decide what counts.",
+                "description": "Areas to watch or to ignore. An object is where it stands, at the middle of its box's bottom edge. An object standing in an ignored area that applies to its kind is ignored. Objects outside the watched areas are still followed and shown greyed; each watched area's own settings decide what counts.",
                 "items": {
                     "type": "object", "required": ["id", "points"],
                     "x-nw-order": ["classes", "frames", "loiter_sec", "min_speed_kmh", "sides_m",
@@ -255,9 +255,9 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                         "points": {"type": "array", "items": point, "minItems": 3, "maxItems": 64},
                         "classes": {
                             "type": "array", "uniqueItems": true, "default": [],
-                            "items": class_list["items"].clone(), "x-nw-zone-kinds": include,
+                            "items": class_list["items"].clone(),
                             "title": "Applies to",
-                            "description": "The kinds of object this area counts. None chosen: every kind."
+                            "description": "Choose which kinds of object to watch or ignore in this area. With none chosen, it applies to every kind."
                         },
                         "frames": {
                             "type": "integer", "minimum": 1, "maximum": 30, "default": 3,
@@ -321,8 +321,17 @@ mod tests {
         }
         assert_eq!(per_class["confirm"]["default"], 70);
         let per_area = &props["zones"]["items"]["properties"];
+        assert!(per_area["classes"].get("x-nw-zone-kinds").is_none());
+        assert_eq!(per_area["classes"]["default"], json!([]));
+        assert_eq!(per_area["classes"]["title"], "Applies to");
+        assert!(per_area["classes"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("car")));
+        assert!(per_area["classes"]["description"]
+            .as_str()
+            .is_some_and(|d| d.len() > 20));
         for key in [
-            "classes",
             "frames",
             "loiter_sec",
             "min_speed_kmh",

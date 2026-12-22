@@ -505,6 +505,120 @@ fn requests_are_checked() {
 }
 
 #[test]
+fn ignored_areas_can_choose_which_kinds_to_ignore() {
+    let mut node = Node::connect();
+    let manifest = hello(&mut node);
+    let area = &manifest["config_schema"]["properties"]["zones"]["items"]["properties"];
+    assert!(area["classes"].get("x-nw-zone-kinds").is_none());
+    for key in [
+        "frames",
+        "loiter_sec",
+        "min_speed_kmh",
+        "sides_m",
+        "events",
+        "alerts",
+    ] {
+        assert_eq!(area[key]["x-nw-zone-kinds"], json!(["include"]), "{key}");
+    }
+
+    let mut config = json!({"zones": [{"id": "parking", "kind": "exclude",
+        "points": [[0, 0], [1, 0], [1, 1], [0, 1]]}]});
+    for class_list in [None, Some(json!([])), Some(json!(["car"]))] {
+        if let Some(list) = class_list {
+            config["zones"][0]["classes"] = list;
+        }
+        let (validation, _) = node.call(method::VALIDATE_CONFIG, json!({"config": config}));
+        assert_eq!(validation.unwrap()["ok"], true);
+    }
+    let (accepted, _) = node.call(
+        method::ATTACH,
+        json!({"binding": 1, "camera": {"id": "c", "name": "Driveway"}, "config": config}),
+    );
+    assert!(accepted.is_ok());
+    config["zones"][0]["classes"] = json!(["person", "car"]);
+    let (accepted, _) = node.call(method::CONFIGURE, json!({"binding": 1, "config": config}));
+    assert!(accepted.is_ok());
+    config["zones"][0]["classes"] = json!(["dragon"]);
+    let (validation, _) = node.call(method::VALIDATE_CONFIG, json!({"config": config}));
+    let validation = validation.unwrap();
+    assert_eq!(validation["ok"], false);
+    assert_eq!(
+        validation["errors"][0]["message"],
+        "parking: unknown class \"dragon\""
+    );
+    let (refused, _) = node.call(method::CONFIGURE, json!({"binding": 1, "config": config}));
+    assert_eq!(refused.unwrap_err(), error_code::INVALID_CONFIG);
+    let (refused, _) = node.call(
+        method::ATTACH,
+        json!({"binding": 2, "camera": {"id": "d", "name": "Door"}, "config": config}),
+    );
+    assert_eq!(refused.unwrap_err(), error_code::INVALID_CONFIG);
+}
+
+/// A picture's detections through the same rules the daemon uses, with the
+/// objects already found so the test can place them in exactly the same spot.
+#[test]
+fn a_person_in_a_parked_car_spot_still_raises_an_alert_and_is_boxed() {
+    use nw_analytics_protocol::messages::OverlayItem;
+    use nw_detect::{
+        activity::{Action, Activity},
+        classes::ClassList,
+        detector::{keep, Detection},
+        drawing,
+        objects::Objects,
+        settings::validate,
+    };
+    let config = json!({"min_duration_sec": 0, "zones": [
+        {"id": "driveway", "points": [[0, 0], [1, 0], [1, 1], [0, 1]]},
+        {"id": "parking", "kind": "exclude", "classes": ["car"],
+         "points": [[0.3, 0.3], [0.7, 0.3], [0.7, 0.9], [0.3, 0.9]]}
+    ]});
+    let settings = validate(&config, &ClassList::built_in().unwrap()).unwrap();
+    let mut objects = Objects::new();
+    let mut activity = Activity::new(&settings);
+    let mut actions = Vec::new();
+    let detection = |class, id: &str, label: &str, rect| Detection {
+        class,
+        id: id.into(),
+        label: label.into(),
+        score: 0.9,
+        rect,
+    };
+    for step in 0..4 {
+        let now_ms = step * 500;
+        let found = vec![
+            detection(
+                0,
+                "person",
+                "Person",
+                [0.35 + 0.03 * step as f32, 0.4, 0.1, 0.3],
+            ),
+            detection(2, "car", "Car", [0.4, 0.4, 0.2, 0.3]),
+        ];
+        let kept = keep(found, &settings);
+        objects.observe(&kept, &settings, now_ms);
+        actions.extend(activity.observe(&objects.presence(&settings, now_ms), now_ms));
+        let boxes = drawing::objects(&objects, &settings, now_ms);
+        assert_eq!(boxes.len(), 1);
+        assert!(
+            matches!(&boxes[0], OverlayItem::Box { label: Some(label), .. }
+                         if label.starts_with("Person "))
+        );
+        if step >= 2 {
+            assert!(matches!(&boxes[0], OverlayItem::Box { style, .. }
+                             if *style == drawing::style(0)));
+        }
+    }
+    assert_eq!(activity.open_of("person"), 1);
+    assert_eq!(activity.open_of("car"), 0);
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::Start { kind, alert: true, .. }, Action::Update { zones, alert: true, .. }]
+            if kind == "person" && zones == &["driveway"]
+    ));
+}
+
+#[test]
 fn local_desktop_pictures_prove_locality_and_keep_capture_identity() {
     use nw_analytics_sdk::{
         local::write_descriptor,

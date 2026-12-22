@@ -13,8 +13,9 @@ pub enum ZoneKind {
 }
 
 /// A polygon on the picture, in coordinates normalised to 0..1, so it
-/// survives a change of stream resolution. The rules below apply to watched
-/// (include) areas; an object standing in an ignored (exclude) area is ignored.
+/// survives a change of stream resolution. An ignored (exclude) area ignores
+/// objects of the classes it applies to. Watched (include) areas also have
+/// rules for when an object counts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Zone {
     pub id: String,
@@ -224,11 +225,14 @@ impl DetectSettings {
         self.classes.iter().find(|choice| choice.id == id)
     }
 
-    /// Whether an object standing at `(x, y)` is in an ignored area.
-    pub fn ignored(&self, x: f32, y: f32) -> bool {
-        self.zones
-            .iter()
-            .any(|zone| zone.is_valid() && zone.kind == ZoneKind::Exclude && zone.contains(x, y))
+    /// Whether an object of this class standing at `(x, y)` is ignored.
+    pub fn ignored(&self, class: &str, x: f32, y: f32) -> bool {
+        self.zones.iter().any(|zone| {
+            zone.is_valid()
+                && zone.kind == ZoneKind::Exclude
+                && zone.applies_to(class)
+                && zone.contains(x, y)
+        })
     }
 
     /// The valid watched areas.
@@ -266,17 +270,15 @@ impl DetectSettings {
         thresholds
     }
 
-    /// Whether an object standing at `(x, y)` (normalised) is in a watched place.
-    pub fn watched(&self, x: f32, y: f32) -> bool {
+    /// Whether an object of this class standing at `(x, y)` is in a watched place.
+    pub fn watched(&self, class: &str, x: f32, y: f32) -> bool {
         let zones: Vec<&Zone> = self.zones.iter().filter(|zone| zone.is_valid()).collect();
         let includes = zones.iter().any(|zone| zone.kind == ZoneKind::Include);
         (!includes
             || zones
                 .iter()
                 .any(|zone| zone.kind == ZoneKind::Include && zone.contains(x, y)))
-            && !zones
-                .iter()
-                .any(|zone| zone.kind == ZoneKind::Exclude && zone.contains(x, y))
+            && !self.ignored(class, x, y)
     }
 
     /// The watched zones an object standing at `(x, y)` is in.
@@ -597,12 +599,18 @@ mod tests {
     fn zones_decide_where_an_object_counts() {
         let square = |id: &str, kind: &str, x0: f32, x1: f32| json!({"id": id, "kind": kind, "points": [[x0, 0.0], [x1, 0.0], [x1, 1.0], [x0, 1.0]]});
         let settings = validate(&json!({"zones": [square("drive", "include", 0.0, 0.5), square("road", "exclude", 0.4, 0.5)]}), &classes()).unwrap();
-        assert!(settings.watched(0.2, 0.9));
-        assert!(!settings.watched(0.45, 0.9), "inside the ignored area");
-        assert!(!settings.watched(0.8, 0.9), "outside every watched zone");
+        assert!(settings.watched("person", 0.2, 0.9));
+        assert!(
+            !settings.watched("person", 0.45, 0.9),
+            "inside the ignored area"
+        );
+        assert!(
+            !settings.watched("person", 0.8, 0.9),
+            "outside every watched zone"
+        );
         assert_eq!(settings.zones_at(0.2, 0.9), vec!["drive".to_owned()]);
         assert!(
-            DetectSettings::default().watched(0.9, 0.9),
+            DetectSettings::default().watched("person", 0.9, 0.9),
             "no zones: everywhere"
         );
         assert!(validate(
@@ -610,5 +618,39 @@ mod tests {
             &classes()
         )
         .is_err());
+    }
+
+    #[test]
+    fn ignored_areas_keep_and_check_their_chosen_classes() {
+        let classes = classes();
+        let mut zone = json!({"id": "parking", "kind": "exclude",
+                              "points": [[0, 0], [1, 0], [1, 1], [0, 1]]});
+        let checked = |zone: &serde_json::Value| validate(&json!({"zones": [zone]}), &classes);
+        for class_list in [None, Some(json!([])), Some(json!(["car", "truck"]))] {
+            if let Some(list) = &class_list {
+                zone["classes"] = list.clone();
+            }
+            let settings = checked(&zone).unwrap();
+            assert_eq!(
+                serde_json::to_value(&settings.zones[0].classes).unwrap(),
+                class_list.unwrap_or(json!([]))
+            );
+            assert!(settings.ignored("car", 0.5, 0.5));
+            assert!(settings.ignored("truck", 0.5, 0.5));
+            assert_eq!(
+                settings.ignored("person", 0.5, 0.5),
+                settings.zones[0].classes.is_empty()
+            );
+            assert_eq!(
+                settings.watched("person", 0.5, 0.5),
+                !settings.zones[0].classes.is_empty()
+            );
+            assert!(!settings.ignored("car", 1.0, 0.5));
+        }
+        zone["classes"] = json!(["car", "dragon"]);
+        assert_eq!(
+            checked(&zone).unwrap_err(),
+            "parking: unknown class \"dragon\""
+        );
     }
 }
