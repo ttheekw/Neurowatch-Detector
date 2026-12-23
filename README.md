@@ -338,6 +338,14 @@ found again where it was, before its event ended, keeps its event. There are no 
 object labelled with its class and confidence, such as `Car 87%`, in its class colour while it
 counts and grey while it does not, `· still` when stationary; on by default) and `zones`.
 
+**How speed is measured.** One camera cannot see distance, so you give it: draw a 4-corner area flat
+on the ground and enter the real length of each side in metres. The plugin works out the perspective
+from those, follows the point where the object touches the ground, and divides the metres it moved
+in the last 1.5 seconds by the time. It is an estimate, not a speed camera: a badly drawn corner, a
+wrong length, a jumping box, a slope or few pictures a second (the default is 2) all show in it. It
+only decides whether an object counts; the speed is not shown or saved. Without the four corners
+and all four lengths, or with a single sighting, the speed is unknown and the limit is ignored.
+
 **Classes come from the model.** NeuroWatch learns the class list from the plugin, so another
 model brings its own classes; see [Your own models](#your-own-models).
 Bindings saved by v0.1.1 (Report: people, vehicles, animals, one confidence) are converted on

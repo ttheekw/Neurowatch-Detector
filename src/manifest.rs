@@ -317,7 +317,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                             "type": "number", "minimum": 0, "maximum": 300, "default": 0,
                             "x-nw-zone-kinds": include,
                             "title": "Minimum speed (km/h)", "x-nw-advanced": true,
-                            "description": "Only an object moving at least this fast counts in the area. Needs a 4-corner area on the ground with its side lengths below. 0: any speed."
+                            "description": "Only an object moving at least this fast counts in the area. An estimate, measured from how far the object's foot moves across a 4-corner area on the ground, so it needs the side lengths below; without them this is ignored. 0: any speed."
                         },
                         "sides_m": {
                             "type": "array", "minItems": 4, "maxItems": 4, "default": [0, 0, 0, 0],
