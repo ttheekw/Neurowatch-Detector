@@ -678,7 +678,7 @@ fn check_agrees(plan: &Plan, size: usize, runner: OrtRunner) -> Result<OrtRunner
 
 /// The sightings worth tracking: a chosen class at or above its confidence,
 /// with a shape the camera allows and a size the camera or a watched area
-/// allows, not standing in an ignored area. Whether
+/// allows, not standing in an ignored area for its class. Whether
 /// a watched area is needed is decided per object, later (`crate::objects`):
 /// an object outside one is still followed and drawn.
 pub fn keep(detections: Vec<Detection>, settings: &DetectSettings) -> Vec<Detection> {
@@ -700,7 +700,7 @@ pub fn keep(detections: Vec<Detection>, settings: &DetectSettings) -> Vec<Detect
         })
         .filter(|d| {
             let (x, y) = d.foot();
-            !settings.ignored(x, y)
+            !settings.ignored(&d.id, x, y)
         })
         .collect()
 }

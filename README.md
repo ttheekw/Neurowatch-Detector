@@ -289,7 +289,7 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 | Run detection on | Automatic | What runs the model for this camera: the CPU, an NVIDIA GPU (CUDA or TensorRT), Intel hardware (OpenVINO) or a graphics card on Windows (DirectML); see [Where the model runs](#where-the-model-runs). One that cannot be used leaves detection on the CPU, and the status says why |
 | Processor threads | 0 | How many threads look at one picture on the CPU (0: as the plugin was started, normally one) |
 | Video decoder | Automatic | Hardware decoders first, falling back to the CPU |
-| Watched areas | whole picture | Watched and ignored areas; an object is where it stands (the middle of its box's bottom edge). Per watched area: which classes it applies to, smallest and largest box per class, pictures in a row (3), loitering time, minimum speed (with the real side lengths of a 4-corner area on the ground), and whether events and alerts need it |
+| Watched areas | whole picture | Watched and ignored areas; an object is where it stands (the middle of its box's bottom edge). Each area can apply to chosen kinds of object (every kind when none are chosen). Per watched area: smallest and largest box per kind, pictures in a row (3), loitering time, minimum speed (with the real side lengths of a 4-corner area on the ground), and whether events and alerts need it |
 
 **Box sizes in watched areas.** Under *Box sizes*, choose a kind of object and its
 smallest and largest box in that area, as percentages of the whole picture. For example,
@@ -300,7 +300,11 @@ area checks its own limits. The camera's size limits apply to objects outside th
 areas and to counting objects anywhere on the picture. An object outside those size limits
 can still be followed and count in an area that accepts its size, as long as it meets the
 area's other rules. Confidence and box width ÷ height still come from *Detect*, and ignored
-areas still ignore every object standing in them.
+areas still ignore the kinds they apply to.
+
+An object standing in any ignored area that applies to its kind is ignored. For example, draw a
+watched area over the driveway and an ignored area over a parking spot, choosing only Car under
+**Applies to** for the ignored area. People walking across that spot can still raise events.
 
 **How an object becomes an event.** Detect follows each object from picture to picture and
 decides on each:

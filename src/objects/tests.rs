@@ -467,6 +467,110 @@ fn an_area_size_override_still_needs_confidence_shape_and_an_applicable_watched_
 }
 
 #[test]
+fn an_ignored_area_without_chosen_classes_ignores_every_kind() {
+    let classes = crate::classes::ClassList::built_in().unwrap();
+    let mut zone = serde_json::json!({"id": "road", "kind": "exclude",
+        "points": [[0, 0], [1, 0], [1, 1], [0, 1]]});
+    let detections = vec![person_at(0.3, 0.9), car_at(0.3, 0.9)];
+    for class_list in [None, Some(serde_json::json!([]))] {
+        if let Some(list) = class_list {
+            zone["classes"] = list;
+        }
+        let s = crate::settings::validate(&serde_json::json!({"zones": [zone]}), &classes).unwrap();
+        let kept = crate::detector::keep(detections.clone(), &s);
+        assert!(kept.is_empty());
+        let mut objects = Objects::new();
+        let seen = run(&mut objects, &s, 0, &[kept.clone(), kept]);
+        assert!(seen.iter().all(|p| p.is_empty()));
+        assert_eq!(objects.seen().count(), 0);
+    }
+}
+
+#[test]
+fn an_ignored_area_for_cars_only_still_reports_a_person_where_the_car_stands() {
+    let s = settings(vec![Zone {
+        kind: ZoneKind::Exclude,
+        classes: vec!["car".into()],
+        ..area("parking", 0.2, 0.8)
+    }]);
+    let rect = [0.3, 0.3, 0.1, 0.3];
+    let kept = crate::detector::keep(
+        vec![found(0, "person", 0.9, rect), found(2, "car", 0.9, rect)],
+        &s,
+    );
+    let mut objects = Objects::new();
+    let seen = run(&mut objects, &s, 0, &[kept.clone(), kept]);
+    assert_eq!(kinds(&seen[1]), ["person"]);
+    assert!(seen[1][0].alert);
+    assert_eq!(objects.seen().count(), 1);
+}
+
+#[test]
+fn a_person_can_walk_across_an_ignored_parking_spot_in_a_watched_area() {
+    let s = settings(vec![
+        Zone {
+            frames: 3,
+            ..area("driveway", 0.0, 1.0)
+        },
+        Zone {
+            kind: ZoneKind::Exclude,
+            classes: vec!["car".into()],
+            ..area("parking", 0.4, 0.6)
+        },
+    ]);
+    let pictures: Vec<Vec<Detection>> = [0.35, 0.38, 0.41, 0.44, 0.47, 0.5, 0.53, 0.56, 0.59]
+        .into_iter()
+        .map(|x| crate::detector::keep(vec![person_at(x, 0.9), car_at(0.4, 0.9)], &s))
+        .collect();
+    let mut objects = Objects::new();
+    let seen = run(&mut objects, &s, 0, &pictures);
+    assert!(seen[1].is_empty());
+    for present in &seen[2..] {
+        assert_eq!(kinds(present), ["person"]);
+        assert_eq!(present[0].zones, ["driveway"]);
+        assert!(present[0].alert);
+        assert_eq!(present[0].object, seen[2][0].object);
+    }
+    assert_eq!(objects.seen().count(), 1);
+}
+
+#[test]
+fn overlapping_ignored_areas_ignore_the_classes_of_each() {
+    let mut s = settings(vec![
+        Zone {
+            kind: ZoneKind::Exclude,
+            classes: vec!["car".into()],
+            ..area("parking", 0.0, 0.6)
+        },
+        Zone {
+            kind: ZoneKind::Exclude,
+            classes: vec!["dog".into()],
+            ..area("garden", 0.4, 0.8)
+        },
+    ]);
+    s.classes.push(ClassChoice::new("dog", 50));
+    for (x, expected) in [
+        (0.25, vec!["person", "dog"]),
+        (0.5, vec!["person"]),
+        (0.7, vec!["person", "car"]),
+        (0.9, vec!["person", "car", "dog"]),
+    ] {
+        let rect = [x - 0.05, 0.2, 0.1, 0.3];
+        let kept = crate::detector::keep(
+            vec![
+                found(0, "person", 0.9, rect),
+                found(2, "car", 0.9, rect),
+                found(16, "dog", 0.9, rect),
+            ],
+            &s,
+        );
+        let mut objects = Objects::new();
+        let seen = run(&mut objects, &s, 0, &[kept.clone(), kept]);
+        assert_eq!(kinds(&seen[1]), expected);
+    }
+}
+
+#[test]
 fn ground_speed_comes_from_a_four_corner_areas_side_lengths() {
     // The whole picture is 40 m wide and 10 m deep.
     let road = Zone {
