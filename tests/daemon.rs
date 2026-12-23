@@ -641,13 +641,27 @@ fn watched_area_box_sizes_are_offered_and_checked_by_the_daemon() {
     let limits = &area["properties"]["size_limits"];
     assert_eq!(limits["x-nw-zone-kinds"], json!(["include"]));
     assert_eq!(limits["default"], json!([]));
+    // Every limit of an area is there to set, none folded away.
+    assert_eq!(
+        limits["items"]["x-nw-order"],
+        json!(["confidence", "confirm", "min_size", "max_size"])
+    );
+    for key in ["size_limits", "loiter_sec", "frames"] {
+        assert!(
+            area["properties"][key].get("x-nw-advanced").is_none(),
+            "{key}"
+        );
+    }
+    // The name NeuroWatch's own plugin list and the docs use.
+    assert_eq!(manifest["name"], "NeuroWatch Detect");
     assert_eq!(
         limits["items"]["properties"]["id"]["x-nw-labels"]["person"],
         "Person"
     );
     let mut config = json!({"classes": [{"id": "person", "min_size": 2}],
         "zones": [{"id": "gate", "points": [[0, 0], [1, 0], [1, 1], [0, 1]],
-                   "size_limits": [{"id": "person", "min_size": 0.5, "max_size": 1.5}]}]});
+                   "size_limits": [{"id": "person", "min_size": 0.5, "max_size": 1.5,
+                                    "confidence": 30, "confirm": 40}]}]});
     let validate = |node: &mut Node, config: &Value| {
         node.call(method::VALIDATE_CONFIG, json!({"config": config}))
             .0
@@ -667,6 +681,8 @@ fn watched_area_box_sizes_are_offered_and_checked_by_the_daemon() {
         json!([{"id": "person", "min_size": 3, "max_size": 2}]),
         json!([{"id": "person", "min_size": -1}]),
         json!([{"id": "person", "max_size": 101}]),
+        json!([{"id": "person", "confidence": 5}]),
+        json!([{"id": "person", "confirm": 100}]),
     ] {
         config["zones"][0]["size_limits"] = limits;
         assert!(!validate(&mut node, &config));

@@ -288,18 +288,23 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 | Run detection on | Automatic | What runs the model for this camera: the CPU, an NVIDIA GPU (CUDA or TensorRT), Intel hardware (OpenVINO) or a graphics card on Windows (DirectML); see [Where the model runs](#where-the-model-runs). One that cannot be used leaves detection on the CPU, and the status says why |
 | Processor threads | 0 | How many threads look at one picture on the CPU (0: as the plugin was started, normally one) |
 | Video decoder | Automatic | Hardware decoders first, falling back to the CPU |
-| Watched areas | whole picture | Watched and ignored areas; an object is where it stands (the middle of its box's bottom edge). Each area can apply to chosen kinds of object (every kind when none are chosen). Per watched area: smallest and largest box per kind, pictures in a row (3), loitering time, minimum speed (with the real side lengths of a 4-corner area on the ground), and whether events and alerts need it |
+| Watched areas | whole picture | Watched and ignored areas; an object is where it stands (the middle of its box's bottom edge). Each area can apply to chosen kinds of object (every kind when none are chosen). Per watched area: confidence, confirmed at, smallest and largest box per kind, time in the area, pictures in a row (3), minimum speed (with the real side lengths of a 4-corner area on the ground), and whether events and alerts need it |
 
-**Box sizes in watched areas.** Under *Box sizes*, choose a kind of object and its
-smallest and largest box in that area, as percentages of the whole picture. For example,
-a distant gate may count people from 0.5% of the picture, while a driveway near the camera
-may count them from 3%. Each entry sets both limits (smallest defaults to 0%, largest to
-100%). Kinds without an entry use their limits under *What to detect*. In overlapping areas each
-area checks its own limits. The camera's size limits apply to objects outside the watched
-areas and to counting objects anywhere on the picture. An object outside those size limits
-can still be followed and count in an area that accepts its size, as long as it meets the
-area's other rules. Confidence and box width ÷ height still come from *What to detect*, and ignored
-areas still ignore the kinds they apply to.
+**An area's own confidence and sizes.** Under *Confidence and size here*, choose a kind of object
+and set, for that area alone:
+
+- **Confidence** and **Confirmed at**, as under *What to detect*. *As the camera* (0) keeps the
+  camera's. A lower value finds more in a distant or dark area; a higher one makes fewer mistakes in
+  a busy one.
+- **Smallest** and **Largest** box, as percentages of the whole picture (from 0% to 100% unless
+  set, in place of the camera's). For example, a distant gate may count people from 0.5% of the
+  picture, while a driveway near the camera may count them from 3%.
+
+Kinds without an entry use their limits under *What to detect*. In overlapping areas each area
+checks its own limits. The camera's limits apply to objects outside the watched areas and to
+counting objects anywhere on the picture. An object outside those limits can still be followed and
+count in an area that accepts it, as long as it meets the area's other rules. Box width ÷ height
+still comes from *What to detect*, and ignored areas still ignore the kinds they apply to.
 
 An object standing in any ignored area that applies to its kind is ignored. For example, draw a
 watched area over the driveway and an ignored area over a parking spot, choosing only Car under
@@ -309,11 +314,11 @@ watched area over the driveway and an ignored area over a parking spot, choosing
 decides on each:
 
 1. **Confirmed:** the middle of its recent scores (missing scores count as zero until there are
-   three) has reached its class's *Confirmed at*. One lucky sighting does not start an event,
+   three) has reached its class's *Confirmed at* (or the area's own). One lucky sighting does not start an event,
    and one weak sighting does not end one.
 2. **In a watched area:** it has stood in the area for the area's *pictures in a row*, for its
-   *loitering time*, at least at its *minimum speed*, the area applies to its class, and
-   its box has a size the area allows.
+   *time in the area*, at least at its *minimum speed*, the area applies to its class, and
+   its confidence and box size are ones the area allows.
 3. **Raises an event:** with any area marked *Only record events from here*, only after it has been in
    one of them (it still counts after leaving if its box fits the camera's limits).
    Objects outside that fit the camera's limits are still followed and drawn, greyed
@@ -322,7 +327,7 @@ decides on each:
    *Only alert from here*, it has been in one of them; otherwise a detection. A detection
    becomes an alert when such an object comes. NeuroWatch's alert rules fire on alerts only.
 5. **Stationary:** after *Stationary after* without moving, it no longer starts or keeps an event,
-   and counts again once it moves. In an area with a loitering time a person keeps its event
+   and counts again once it moves. In an area with a time to stay a person keeps its event
    while there; anything else only until that time has passed. So a parked car ends its event;
    an area drawn where cars pass, not where they park, keeps parked cars out altogether.
 

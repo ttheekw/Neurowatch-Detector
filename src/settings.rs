@@ -27,7 +27,8 @@ pub struct Zone {
     /// The classes this area applies to; empty: every class.
     #[serde(default)]
     pub classes: Vec<String>,
-    /// Box sizes for individual classes in this area, overriding the camera's.
+    /// Limits for individual classes in this area, overriding the camera's:
+    /// box sizes, and how sure the detector must be.
     #[serde(default)]
     pub size_limits: Vec<SizeLimit>,
     /// Pictures in a row an object must stand in it to be in it.
@@ -78,10 +79,33 @@ impl Zone {
 
     /// Whether a box has an allowed size in this area.
     pub fn fits_size(&self, choice: &ClassChoice, rect: [f32; 4]) -> bool {
-        match self.size_limits.iter().find(|limit| limit.id == choice.id) {
+        match self.limit(&choice.id) {
             Some(limit) => fits_size(rect, limit.min_size, limit.max_size),
             None => choice.fits_size(rect),
         }
+    }
+
+    /// This area's limits for a class, if it has its own.
+    fn limit(&self, class: &str) -> Option<&SizeLimit> {
+        self.size_limits.iter().find(|limit| limit.id == class)
+    }
+
+    /// The confidence (percent) a sighting needs in this area: its own, or
+    /// the camera's.
+    pub fn confidence(&self, choice: &ClassChoice) -> u8 {
+        self.limit(&choice.id)
+            .map(|limit| limit.confidence)
+            .filter(|own| *own > 0)
+            .unwrap_or(choice.confidence)
+    }
+
+    /// Where an object is confirmed in this area (percent): its own, or the
+    /// camera's.
+    pub fn confirm(&self, choice: &ClassChoice) -> u8 {
+        self.limit(&choice.id)
+            .map(|limit| limit.confirm)
+            .filter(|own| *own > 0)
+            .unwrap_or(choice.confirm)
     }
 
     /// Even-odd test of a normalised point.
@@ -100,7 +124,8 @@ impl Zone {
     }
 }
 
-/// The smallest and largest box of one class in a watched area.
+/// One class's limits in a watched area: its smallest and largest box, and
+/// how sure the detector must be of it there (0: as the camera's).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SizeLimit {
     pub id: String,
@@ -108,6 +133,10 @@ pub struct SizeLimit {
     pub min_size: f32,
     #[serde(default = "default_max_size")]
     pub max_size: f32,
+    #[serde(default)]
+    pub confidence: u8,
+    #[serde(default)]
+    pub confirm: u8,
 }
 
 /// One class a binding reports.
@@ -297,7 +326,13 @@ impl DetectSettings {
         let mut thresholds = vec![None; classes.len()];
         for choice in &self.classes {
             if let Some(index) = classes.index_of(&choice.id) {
-                thresholds[index] = Some(f32::from(choice.confidence) / 100.0);
+                // An area may accept weaker sightings than the camera does.
+                let lowest = self
+                    .watched_zones()
+                    .filter(|zone| zone.applies_to(&choice.id))
+                    .map(|zone| zone.confidence(choice))
+                    .fold(choice.confidence, u8::min);
+                thresholds[index] = Some(f32::from(lowest) / 100.0);
             }
         }
         thresholds
@@ -511,7 +546,7 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
                 }
                 if !ids.insert(&limit.id) {
                     return Err(format!(
-                        "{}: size limits for class {:?} are set twice",
+                        "{}: limits for class {:?} are set twice",
                         zone.id, limit.id
                     ));
                 }
@@ -521,6 +556,14 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
                 {
                     return Err(format!(
                         "{}: {} size must be 0–100%, smallest at most largest",
+                        zone.id, limit.id
+                    ));
+                }
+                if (limit.confidence != 0 && !CONFIDENCE_RANGE.contains(&limit.confidence))
+                    || (limit.confirm != 0 && !CONFIRM_RANGE.contains(&limit.confirm))
+                {
+                    return Err(format!(
+                        "{}: {} confidence must be 10–95% and confirmed at 10–99%, or 0 for the camera's",
                         zone.id, limit.id
                     ));
                 }
@@ -724,6 +767,48 @@ mod tests {
     }
 
     #[test]
+    fn each_area_can_choose_how_sure_the_detector_must_be() {
+        let list = classes();
+        let zone = |kind: &str, limits| {
+            json!({"id": kind, "kind": kind, "points": [[0, 0], [1, 0], [1, 1]],
+                   "size_limits": limits})
+        };
+        let read = |zone| {
+            validate(
+                &json!({"classes": [{"id": "person", "confidence": 50, "confirm": 70},
+                                    {"id": "car", "confidence": 40}], "zones": [zone]}),
+                &list,
+            )
+            .unwrap()
+        };
+        let person = list.index_of("person").unwrap();
+        let car = list.index_of("car").unwrap();
+        // Not set, or 0: the camera's.
+        for limits in [json!([]), json!([{"id": "person", "min_size": 1}])] {
+            let settings = read(zone("include", limits));
+            let area = &settings.zones[0];
+            assert_eq!(area.confidence(&settings.classes[0]), 50);
+            assert_eq!(area.confirm(&settings.classes[0]), 70);
+            assert_eq!(settings.thresholds(&list)[person], Some(0.5));
+        }
+        // A lower one makes the model's weaker sightings available; a higher
+        // one does not take the camera's away.
+        for (own, threshold) in [(30, 0.3), (80, 0.5)] {
+            let limits = json!([{"id": "person", "confidence": own, "confirm": 90}]);
+            let settings = read(zone("include", limits.clone()));
+            let area = &settings.zones[0];
+            assert_eq!(area.confidence(&settings.classes[0]), own);
+            assert_eq!(area.confirm(&settings.classes[0]), 90);
+            assert_eq!(area.confidence(&settings.classes[1]), 40, "another kind");
+            assert_eq!(settings.thresholds(&list)[person], Some(threshold));
+            assert_eq!(settings.thresholds(&list)[car], Some(0.4));
+            // An ignored area has no say in it.
+            let ignored = read(zone("exclude", limits));
+            assert_eq!(ignored.thresholds(&list)[person], Some(0.5));
+        }
+    }
+
+    #[test]
     fn invalid_area_box_sizes_are_refused() {
         let list = classes();
         for limits in [
@@ -735,6 +820,10 @@ mod tests {
             json!([{"id": "person", "min_size": 101}]),
             json!([{"id": "person", "max_size": 101}]),
             json!([{"id": "person", "max_size": "large"}]),
+            json!([{"id": "person", "confidence": 9}]),
+            json!([{"id": "person", "confidence": 96}]),
+            json!([{"id": "person", "confirm": 9}]),
+            json!([{"id": "person", "confirm": 100}]),
             json!([{"min_size": 2}]),
             json!(null),
             json!({"id": "person"}),

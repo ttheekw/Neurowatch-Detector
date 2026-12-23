@@ -8,8 +8,11 @@
 //!   edge) has been inside the area for the area's `frames` pictures in a row,
 //!   for at least its `loiter_sec`, at least at its `min_speed_kmh` (a
 //!   4-corner area with its real side lengths gives ground speed), and the
-//!   area applies to its class and allows its box's size. An object whose
-//!   size the camera does not allow counts only while it counts in an area.
+//!   area applies to its class, allows its box's size and is sure enough of
+//!   it (an area may have its own confidence and `confirm` for a class; else
+//!   they are the class's). An object the camera itself does not allow (its
+//!   size, its confidence, not confirmed) counts only while it counts in an
+//!   area.
 //! - **Raises an event:** with any area marked `events`, only an object that
 //!   has been in one of them; **an alert:** its class is an alert class and,
 //!   with any area marked `alerts`, it has been in one of them.
@@ -53,6 +56,7 @@ pub struct Object {
     pub score: f32,
     /// Seen on the newest picture.
     pub seen_now: bool,
+    /// By its class's own `confirm`; each area keeps its own.
     pub confirmed: bool,
     /// Has been in an area marked `events` / `alerts`.
     pub entered_events: bool,
@@ -74,6 +78,8 @@ struct AreaState {
     run: u32,
     /// When that run began.
     since_ms: i64,
+    /// Its scores have reached what this area needs.
+    confirmed: bool,
     /// Counts as in the area now (all of the area's rules met).
     counts: bool,
 }
@@ -265,7 +271,8 @@ impl Object {
     fn judge(&mut self, settings: &DetectSettings, watched: &[&Zone], now_ms: i64) {
         let choice = settings.class(&self.kind);
         let confirm = choice.map_or(crate::settings::DEFAULT_CONFIRM, |choice| choice.confirm);
-        self.confirmed |= median(&self.scores) >= f32::from(confirm) / 100.0;
+        let typical = median(&self.scores);
+        self.confirmed |= typical >= f32::from(confirm) / 100.0;
         self.stationary = settings.stationary_after_sec > 0.0
             && now_ms.saturating_sub(self.rest.1)
                 >= (settings.stationary_after_sec * 1000.0) as i64;
@@ -274,23 +281,35 @@ impl Object {
         }
         let (x, y) = self.foot();
         for (zone, state) in watched.iter().zip(self.areas.iter_mut()) {
+            // Too weak a sighting for this area is as if it was not seen there:
+            // it neither counts nor ends the run.
+            let sure = choice
+                .is_some_and(|choice| self.score >= f32::from(zone.confidence(choice)) / 100.0);
             if zone.applies_to(&self.kind)
                 && zone.contains(x, y)
                 && choice.is_some_and(|choice| zone.fits_size(choice, self.rect))
             {
-                if state.run == 0 {
-                    state.since_ms = now_ms;
+                if sure {
+                    if state.run == 0 {
+                        state.since_ms = now_ms;
+                    }
+                    state.run = state.run.saturating_add(1);
                 }
-                state.run = state.run.saturating_add(1);
             } else {
                 state.run = 0;
             }
+            state.confirmed |=
+                typical >= choice.map_or(1.0, |choice| f32::from(zone.confirm(choice)) / 100.0);
             let long_enough =
                 now_ms.saturating_sub(state.since_ms) >= (zone.loiter_sec * 1000.0) as i64;
             let fast_enough = zone.min_speed_kmh <= 0.0
                 || speed_kmh(zone, &self.feet).is_none_or(|kmh| kmh >= zone.min_speed_kmh);
-            state.counts = state.run >= u32::from(zone.frames.max(1)) && long_enough && fast_enough;
-            if state.counts && self.confirmed {
+            state.counts = sure
+                && state.confirmed
+                && state.run >= u32::from(zone.frames.max(1))
+                && long_enough
+                && fast_enough;
+            if state.counts {
                 self.entered_events |= zone.events;
                 self.entered_alerts |= zone.alerts;
             }
@@ -306,14 +325,14 @@ impl Object {
     }
 
     fn counts(&self, settings: &DetectSettings, watched: &[&Zone], now_ms: i64) -> bool {
-        if !self.seen_now || !self.confirmed || !self.entered_events {
+        if !self.seen_now || !self.entered_events {
             return false;
         }
-        if !settings
-            .class(&self.kind)
-            .is_some_and(|choice| choice.fits_size(self.rect))
-            && !self.areas.iter().any(|state| state.counts)
-        {
+        let camera_allows = self.confirmed
+            && settings.class(&self.kind).is_some_and(|choice| {
+                choice.fits_size(self.rect) && self.score >= f32::from(choice.confidence) / 100.0
+            });
+        if !camera_allows && !self.areas.iter().any(|state| state.counts) {
             return false;
         }
         if !self.stationary {

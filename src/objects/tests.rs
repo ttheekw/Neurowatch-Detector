@@ -275,7 +275,75 @@ fn person_sizes(min_size: f32, max_size: f32) -> Vec<SizeLimit> {
         id: "person".into(),
         min_size,
         max_size,
+        confidence: 0,
+        confirm: 0,
     }]
+}
+
+fn person_sureness(confidence: u8, confirm: u8) -> Vec<SizeLimit> {
+    vec![SizeLimit {
+        confidence,
+        confirm,
+        ..person_sizes(0.0, 100.0).remove(0)
+    }]
+}
+
+/// The areas a person at `x` counted in on each of six pictures at `score`.
+fn six_pictures(s: &DetectSettings, x: f32, score: f32) -> Vec<Vec<Vec<String>>> {
+    run(
+        &mut Objects::new(),
+        s,
+        0,
+        &vec![vec![person_at(x, score)]; 6],
+    )
+    .into_iter()
+    .map(|seen| seen.into_iter().map(|p| p.zones).collect())
+    .collect()
+}
+
+#[test]
+fn an_area_can_accept_less_sure_sightings_than_the_camera() {
+    let s = settings(vec![Zone {
+        size_limits: person_sureness(30, 35),
+        events: false,
+        alerts: false,
+        ..area("far", 0.0, 0.4)
+    }]);
+    // 40%: under the camera's 50%, enough for the area once confirmed there.
+    let inside = six_pictures(&s, 0.1, 0.4);
+    assert!(inside[0].is_empty(), "one sighting confirms nothing");
+    assert_eq!(inside[5], [["far"]]);
+    // The same sighting elsewhere, and a weaker one in the area, do not count.
+    assert!(six_pictures(&s, 0.7, 0.4).iter().all(Vec::is_empty));
+    assert!(six_pictures(&s, 0.1, 0.25).iter().all(Vec::is_empty));
+}
+
+#[test]
+fn an_area_can_need_surer_sightings_than_the_camera() {
+    let s = settings(vec![Zone {
+        size_limits: person_sureness(80, 85),
+        ..area("busy", 0.0, 0.4)
+    }]);
+    assert!(six_pictures(&s, 0.1, 0.75).iter().all(Vec::is_empty));
+    // Over its confidence, never confirmed there.
+    assert!(six_pictures(&s, 0.1, 0.82).iter().all(Vec::is_empty));
+    assert_eq!(six_pictures(&s, 0.1, 0.9)[5], [["busy"]]);
+}
+
+#[test]
+fn a_weak_sighting_does_not_restart_the_time_in_a_stricter_area() {
+    let s = settings(vec![Zone {
+        size_limits: person_sureness(80, 80),
+        loiter_sec: 2.0,
+        ..area("busy", 0.0, 0.4)
+    }]);
+    let scores = [0.9, 0.9, 0.6, 0.9, 0.9, 0.6];
+    let pictures: Vec<_> = scores.map(|score| vec![person_at(0.1, score)]).into();
+    let seen = run(&mut Objects::new(), &s, 0, &pictures);
+    assert!(seen[3].is_empty(), "1.5 s");
+    assert_eq!(seen[4][0].zones, ["busy"], "2 s, whatever happened between");
+    // It has entered the area; this sighting itself is not in it.
+    assert!(seen[5].iter().all(|p| p.zones.is_empty()));
 }
 
 #[test]

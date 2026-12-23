@@ -676,9 +676,9 @@ fn check_agrees(plan: &Plan, size: usize, runner: OrtRunner) -> Result<OrtRunner
     Ok(runner)
 }
 
-/// The sightings worth tracking: a chosen class at or above its confidence,
-/// with a shape the camera allows and a size the camera or a watched area
-/// allows, not standing in an ignored area for its class. Whether
+/// The sightings worth tracking: a chosen class with a shape the camera
+/// allows, and a confidence and size the camera allows, or the watched area it
+/// stands in; not standing in an ignored area for its class. Whether
 /// a watched area is needed is decided per object, later (`crate::objects`):
 /// an object outside one is still followed and drawn.
 pub fn keep(detections: Vec<Detection>, settings: &DetectSettings) -> Vec<Detection> {
@@ -686,14 +686,15 @@ pub fn keep(detections: Vec<Detection>, settings: &DetectSettings) -> Vec<Detect
         .into_iter()
         .filter(|d| {
             settings.class(&d.id).is_some_and(|choice| {
-                d.score >= f32::from(choice.confidence) / 100.0
-                    && choice.fits_shape(d.rect)
-                    && (choice.fits_size(d.rect) || {
+                let sure = |confidence: u8| d.score >= f32::from(confidence) / 100.0;
+                choice.fits_shape(d.rect)
+                    && ((sure(choice.confidence) && choice.fits_size(d.rect)) || {
                         let (x, y) = d.foot();
                         settings.watched_zones().any(|zone| {
                             zone.applies_to(&d.id)
                                 && zone.contains(x, y)
                                 && zone.fits_size(choice, d.rect)
+                                && sure(zone.confidence(choice))
                         })
                     })
             })

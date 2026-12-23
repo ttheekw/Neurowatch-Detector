@@ -1,6 +1,7 @@
 //! What this plugin tells NeuroWatch about itself.
-use crate::classes::ClassList;
+use crate::classes::{ClassList, CONFIDENCE_RANGE};
 use crate::engine::Device;
+use crate::settings::CONFIRM_RANGE;
 use nw_analytics_protocol::{
     messages::{
         Codec, EventKindInfo, Manifest, MediaRequest, OverlayLayer, StreamChoice, VideoRequest,
@@ -24,7 +25,7 @@ pub fn manifest() -> Manifest {
 pub fn manifest_for(classes: &ClassList) -> Manifest {
     Manifest {
         id: PLUGIN_ID.into(),
-        name: "Object detection".into(),
+        name: "NeuroWatch Detect".into(),
         vendor: "NeuroWatch".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: PROTOCOL_VERSION,
@@ -252,8 +253,8 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                 "description": "Draw where things count, or where to ignore them. An object is where it touches the ground: the middle of its box's bottom edge.",
                 "items": {
                     "type": "object", "required": ["id", "points"],
-                    "x-nw-order": ["classes", "size_limits", "frames", "loiter_sec", "min_speed_kmh", "sides_m",
-                                   "events", "alerts"],
+                    "x-nw-order": ["classes", "size_limits", "loiter_sec", "frames", "events", "alerts",
+                                   "min_speed_kmh", "sides_m"],
                     "properties": {
                         "id": {"type": "string", "minLength": 1},
                         "name": {"type": "string"},
@@ -268,13 +269,25 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                         "size_limits": {
                             "type": "array", "uniqueItems": true, "default": [],
                             "x-nw-zone-kinds": include,
-                            "title": "Box sizes", "x-nw-advanced": true,
-                            "description": "The smallest and largest boxes this area counts for each kind of object. Kinds without their own limits here use the camera's limits.",
+                            "title": "Confidence and size here",
+                            "description": "How sure the detector must be of a kind in this area, and the smallest and largest boxes that count. Added kinds use these sizes instead of the camera's; kinds you do not add keep the camera's limits from What to detect.",
                             "items": {
                                 "type": "object", "required": ["id"],
-                                "x-nw-order": ["min_size", "max_size"],
+                                "x-nw-order": ["confidence", "confirm", "min_size", "max_size"],
                                 "properties": {
                                     "id": {"enum": ids, "x-nw-labels": labels},
+                                    "confidence": {
+                                        "type": "integer", "minimum": 0, "maximum": CONFIDENCE_RANGE.end(), "default": 0,
+                                        "x-nw-zero": "As the camera",
+                                        "title": "Confidence (%)",
+                                        "description": "Sightings scored below this do not count in this area. Lower than the camera's finds more here; higher makes fewer mistakes here. 10 to 95, or 0 for the camera's."
+                                    },
+                                    "confirm": {
+                                        "type": "integer", "minimum": 0, "maximum": CONFIRM_RANGE.end(), "default": 0,
+                                        "x-nw-zero": "As the camera",
+                                        "title": "Confirmed at (%)",
+                                        "description": "An object counts in this area once its typical score over its last pictures reaches this. 10 to 99, or 0 for the camera's."
+                                    },
                                     "min_size": {
                                         "type": "number", "minimum": 0, "maximum": 100, "default": 0,
                                         "title": "Smallest (% of picture)",
@@ -291,14 +304,14 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                         "frames": {
                             "type": "integer", "minimum": 1, "maximum": 30, "default": 3,
                             "x-nw-zone-kinds": include,
-                            "title": "Pictures in a row", "x-nw-advanced": true,
+                            "title": "Pictures in a row",
                             "description": "An object is in the area once it has stood in it on this many analysed pictures in a row, so a box that jitters over the edge does not count."
                         },
                         "loiter_sec": {
                             "type": "number", "minimum": 0, "maximum": 3600, "default": 0,
                             "x-nw-zone-kinds": include,
-                            "title": "Loitering time (seconds)",
-                            "description": "Count something only once it has stayed in the area this long. 0: at once."
+                            "title": "Time in the area (seconds)",
+                            "description": "Count something only once it has stayed in the area this long, such as someone loitering. 0: at once."
                         },
                         "min_speed_kmh": {
                             "type": "number", "minimum": 0, "maximum": 300, "default": 0,
@@ -419,7 +432,20 @@ mod tests {
         let item = &limits["items"];
         assert_eq!(item["type"], "object");
         assert_eq!(item["required"], json!(["id"]));
-        assert_eq!(item["x-nw-order"], json!(["min_size", "max_size"]));
+        assert_eq!(
+            item["x-nw-order"],
+            json!(["confidence", "confirm", "min_size", "max_size"])
+        );
+        // How sure: the camera's unless set, up to what the camera allows.
+        for key in ["confidence", "confirm"] {
+            assert_eq!(item["properties"][key]["default"], 0, "{key}");
+            assert_eq!(item["properties"][key]["minimum"], 0, "{key}");
+            assert_eq!(item["properties"][key]["x-nw-zero"], "As the camera");
+            assert_eq!(
+                item["properties"][key]["maximum"], camera[key]["maximum"],
+                "{key}"
+            );
+        }
         let properties = &item["properties"];
         assert_eq!(properties["id"], camera["id"]);
         assert_eq!(properties["id"]["enum"], json!(["ball"]));
