@@ -22,6 +22,7 @@ pub mod engine;
 pub mod gstreamer_runtime;
 pub mod manifest;
 pub mod memory;
+mod motion;
 pub mod objects;
 pub mod scaling;
 pub mod server;

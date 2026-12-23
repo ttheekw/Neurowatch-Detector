@@ -148,7 +148,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
         "type": "object",
         // The order the settings form shows them in (JSON objects lose theirs).
         "x-nw-order": ["classes", "alert_classes", "min_duration_sec", "cooldown_sec",
-                       "stationary_after_sec", "zones", "analysis_fps", "low_cpu", "device", "threads", "decoder"],
+                       "stationary_after_sec", "zones", "analysis_fps", "low_cpu", "motion_only", "device", "threads", "decoder"],
         "properties": {
             "classes": {
                 "type": "array", "x-nw-widget": "nw:classes", "uniqueItems": true,
@@ -224,6 +224,8 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                              "description": "More catches quick visits and uses more processing. Two is enough for people walking past."},
             "low_cpu": {"type": "boolean", "default": false, "title": "Keyframes only (low CPU)",
                         "description": "Looks at about one picture every one or two seconds. Uses far less processing, and can miss quick visits."},
+            "motion_only": {"type": "boolean", "default": false, "title": "Detect when there is motion",
+                            "description": "Saves processing when the picture is still. Also looks for objects every two seconds to catch slow movement, and keeps looking while following an object or while its event is ending."},
             "device": {
                 "enum": devices, "default": "auto", "x-nw-labels": device_labels,
                 "title": "Run detection on",
@@ -443,6 +445,11 @@ mod tests {
             schema["properties"]["analysis_fps"]["default"],
             json!(defaults.analysis_fps)
         );
+        let motion = &schema["properties"]["motion_only"];
+        assert_eq!(motion["type"], "boolean");
+        assert_eq!(motion["default"], json!(defaults.motion_only));
+        assert_eq!(motion["default"], false);
+        assert_eq!(motion["title"], "Detect when there is motion");
     }
 
     #[test]

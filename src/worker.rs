@@ -8,6 +8,7 @@ use crate::detector::{self, Model};
 use crate::drawing;
 use crate::engine::{self, InferenceTimes};
 use crate::manifest::{OBJECTS, ZONES};
+use crate::motion::Motion;
 use crate::objects::Objects;
 use crate::scaling::{self, GpuScale, Scaler};
 use crate::settings::DetectSettings;
@@ -577,6 +578,7 @@ struct Run {
     model: Arc<Model>,
     /// The objects followed over pictures, and the rules on them.
     objects: Objects,
+    motion: Motion,
     activity: Activity,
     /// Each open event's protocol number, by its number in `activity`.
     event: BTreeMap<u64, u64>,
@@ -609,6 +611,7 @@ impl Run {
             binding,
             activity: Activity::new(&settings),
             objects: Objects::new(),
+            motion: Motion::default(),
             model,
             settings,
             events,
@@ -802,6 +805,7 @@ impl Run {
         self.clear_layer(ZONES);
         self.activity = Activity::new(&self.settings);
         self.objects = Objects::new();
+        self.motion = Motion::default();
         self.last_ms = None;
     }
 
@@ -1051,6 +1055,24 @@ impl Run {
             self.reset_detection();
         }
         self.last_ms = Some(now_ms);
+        if self.settings.motion_only
+            && !self.motion.detect(
+                &pixels,
+                (width, height),
+                now_ms,
+                !self.objects.is_empty() || !self.activity.is_empty(),
+            )
+        {
+            // No objects or open events to follow. Send the empty result for
+            // this picture as usual; the decoder and picture clock keep going.
+            let detail = self.detail.get_or_insert_with(String::new);
+            if !detail.is_empty() {
+                detail.push_str("; ");
+            }
+            detail.push_str("Waiting for motion");
+            self.detected(now_ms, Ok(vec![]));
+            return;
+        }
         let thresholds = self.settings.thresholds(&self.model.classes);
         let started = Instant::now();
         let found = self
@@ -1063,6 +1085,11 @@ impl Run {
             self.times.clear();
         } else if found.is_ok() {
             self.times.add(started.elapsed());
+        }
+        if self.settings.motion_only && found.is_err() {
+            // Try the next picture even if the regular check failed on a
+            // still scene.
+            self.motion = Motion::default();
         }
         self.detected(now_ms, found);
     }
@@ -1565,6 +1592,72 @@ mod fallback_tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(Quiet),
         )
+    }
+
+    #[test]
+    fn still_pictures_go_to_the_model_only_as_often_as_needed_when_enabled() {
+        let classes = crate::classes::ClassList::built_in().unwrap();
+        let mut settings =
+            crate::settings::validate(&serde_json::json!({"device": "cpu"}), &classes).unwrap();
+        let model = detector::for_camera(&settings, false).unwrap();
+        let still = vec![128; 64 * 64 * 3];
+        for enabled in [false, true] {
+            settings.motion_only = enabled;
+            let sent = Arc::new(Recorded(Default::default()));
+            let mut run = Run::new(
+                1,
+                settings.clone(),
+                model.clone(),
+                Arc::new(AtomicU64::new(0)),
+                sent.clone(),
+            );
+            let mut detected = vec![];
+            for seq in 0..12 {
+                // Inference times are only added when the model actually ran.
+                run.times.clear();
+                run.picture((still.clone(), 64, 64, Some(seq as i64 * 500), Some(seq)));
+                if run.times.average().is_some() {
+                    detected.push(seq);
+                    assert!(run.detail.is_none());
+                } else {
+                    assert_eq!(run.detail.as_deref(), Some("Waiting for motion"));
+                }
+                assert_eq!(run.state, BindingState::Running);
+            }
+            let drawings = sent.0.lock().unwrap();
+            assert_eq!(
+                drawings
+                    .iter()
+                    .filter(|(layer, _, _)| layer == OBJECTS)
+                    .count(),
+                12,
+                "even skipped pictures have their own empty drawing"
+            );
+            assert!(drawings.iter().all(|(_, _, items)| *items == 0));
+            drop(drawings);
+            assert_eq!(run.frames, 12);
+            if enabled {
+                assert_eq!(detected, [0, 1, 2, 3, 7, 11]);
+                run.times.clear();
+                run.picture((still.clone(), 64, 64, Some(6000), Some(12)));
+                assert!(run.times.average().is_none());
+                // Motion between regular checks wakes the real model.
+                let changed = vec![200; still.len()];
+                run.picture((changed, 64, 64, Some(6500), Some(13)));
+                assert!(run.times.average().is_some());
+                // Resetting the stream or going back on its timeline forces
+                // a fresh check, even of exactly the same picture.
+                run.restart();
+                run.times.clear();
+                run.picture((still.clone(), 64, 64, Some(7000), Some(14)));
+                assert!(run.times.average().is_some());
+                run.times.clear();
+                run.picture((still.clone(), 64, 64, Some(1000), Some(15)));
+                assert!(run.times.average().is_some());
+            } else {
+                assert_eq!(detected, (0..12).collect::<Vec<_>>());
+            }
+        }
     }
 
     /// A hardware decoder, with a GPU scaler or not, as `unit` leaves it.

@@ -285,6 +285,7 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 | Stationary after | 10 s | An object that has not moved this long no longer starts or keeps an event (0: never) |
 | Pictures analysed per second | 2 | More catches quick visits and uses more processor |
 | Keyframes only (low CPU) | off | About one picture every one or two seconds |
+| Detect when there is motion | off | Saves processing on still pictures when there are no objects to follow |
 | Run detection on | Automatic | What runs the model for this camera: the CPU, an NVIDIA GPU (CUDA or TensorRT), Intel hardware (OpenVINO) or a graphics card on Windows (DirectML); see [Where the model runs](#where-the-model-runs). One that cannot be used leaves detection on the CPU, and the status says why |
 | Processor threads | 0 | How many threads look at one picture on the CPU (0: as the plugin was started, normally one) |
 | Video decoder | Automatic | Hardware decoders first, falling back to the CPU |
@@ -327,6 +328,16 @@ YOLOX-Nano, so two pictures a second per camera use under a tenth of one core. T
 measurement, not a benchmark: run `nw-detect --check` to time it on your machine.
 `--model PATH` loads a larger YOLOX export, such as YOLOX-Tiny, for better accuracy on small
 objects at about three times the work; see [models/README.md](models/README.md).
+
+**Detect when there is motion.** On a quiet camera this saves processor time by looking for
+changes in the picture before running the model. It compares small blocks with a reference
+picture so slow movement can add up, and runs the model at least every two seconds as pictures
+arrive, even if no change was found. It keeps looking for two seconds after movement, while
+any chosen object is being followed (even standing still), and until its event has ended.
+Movement anywhere in the picture can wake the model. Watched and ignored areas still decide
+what counts. Quick visits with very little visible change can still be missed between checks.
+With keyframes two seconds apart, the regular check may already run on every one. Off, every
+picture at the camera's analysis rate goes to the model as usual.
 
 ### Where the model runs
 

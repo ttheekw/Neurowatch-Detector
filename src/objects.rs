@@ -103,6 +103,11 @@ impl Objects {
         Self::default()
     }
 
+    /// Whether there are no objects left to follow, including recently lost ones.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
     /// The objects seen on the newest picture.
     pub fn seen(&self) -> impl Iterator<Item = &Object> {
         self.objects.iter().filter(|object| object.seen_now)
