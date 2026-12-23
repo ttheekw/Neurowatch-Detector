@@ -1,6 +1,6 @@
 use super::*;
 use crate::detector::tests::found;
-use crate::settings::{ClassChoice, ZoneKind};
+use crate::settings::{ClassChoice, SizeLimit, ZoneKind};
 
 const STEP: i64 = 500; // 2 pictures a second
 
@@ -19,6 +19,7 @@ fn area(id: &str, x0: f32, x1: f32) -> Zone {
         kind: ZoneKind::Include,
         points: vec![[x0, 0.0], [x1, 0.0], [x1, 1.0], [x0, 1.0]],
         classes: vec![],
+        size_limits: vec![],
         frames: 1,
         loiter_sec: 0.0,
         min_speed_kmh: 0.0,
@@ -49,7 +50,8 @@ fn run(
         .enumerate()
         .map(|(i, detections)| {
             let now = from_ms + i as i64 * STEP;
-            objects.observe(detections, settings, now);
+            let kept = crate::detector::keep(detections.clone(), settings);
+            objects.observe(&kept, settings, now);
             objects.presence(settings, now)
         })
         .collect()
@@ -266,6 +268,202 @@ fn an_area_for_cars_only_does_not_count_a_person() {
         &vec![vec![person_at(0.3, 0.9), car_at(0.5, 0.9)]; 3],
     );
     assert_eq!(kinds(&seen[2]), ["car"]);
+}
+
+fn person_sizes(min_size: f32, max_size: f32) -> Vec<SizeLimit> {
+    vec![SizeLimit {
+        id: "person".into(),
+        min_size,
+        max_size,
+    }]
+}
+
+#[test]
+fn distant_and_near_areas_can_allow_smaller_and_larger_boxes_than_the_camera() {
+    let mut s = settings(vec![
+        Zone {
+            size_limits: person_sizes(0.5, 2.0),
+            ..area("gate", 0.0, 0.4)
+        },
+        Zone {
+            size_limits: person_sizes(3.0, 10.0),
+            ..area("drive", 0.6, 1.0)
+        },
+    ]);
+    s.classes[0].min_size = 2.0;
+    s.classes[0].max_size = 4.0;
+    // Identical 1.5% boxes, one in each area and one outside.
+    let small = vec![
+        person_at(0.1, 0.9),
+        person_at(0.7, 0.9),
+        person_at(0.45, 0.9),
+    ];
+    let mut objects = Objects::new();
+    let seen = run(&mut objects, &s, 0, &[small.clone(), small]);
+    assert_eq!(objects.seen().count(), 1);
+    assert_eq!(seen[1].len(), 1);
+    assert_eq!(seen[1][0].zones, ["gate"]);
+    // 5% boxes exceed the camera's largest, but the one in the drive counts.
+    let large = |x| found(0, "person", 0.9, [x, 0.3, 0.1, 0.5]);
+    let pictures = vec![vec![large(0.1), large(0.7), large(0.45)]; 2];
+    let mut objects = Objects::new();
+    let seen = run(&mut objects, &s, 0, &pictures);
+    assert_eq!(objects.seen().count(), 1);
+    assert_eq!(seen[1].len(), 1);
+    assert_eq!(seen[1][0].zones, ["drive"]);
+}
+
+#[test]
+fn each_overlapping_area_counts_only_boxes_of_its_own_sizes() {
+    let mut s = settings(vec![
+        Zone {
+            size_limits: person_sizes(0.5, 2.0),
+            alerts: false,
+            ..area("gate", 0.0, 0.6)
+        },
+        Zone {
+            size_limits: person_sizes(2.0, 4.0),
+            ..area("drive", 0.0, 0.6)
+        },
+        area("yard", 0.0, 0.6),
+    ]);
+    s.classes[0].min_size = 2.0;
+    let mut objects = Objects::new();
+    let seen = run(&mut objects, &s, 0, &vec![vec![person_at(0.1, 0.9)]; 2]);
+    assert_eq!(seen[1][0].zones, ["gate"]);
+    assert!(!seen[1][0].alert);
+    // A 3% box passes the camera, the drive and the yard, outgrowing the gate.
+    let larger = found(0, "person", 0.9, [0.1, 0.3, 0.1, 0.3]);
+    let seen = run(&mut objects, &s, 1000, &[vec![larger]]);
+    assert_eq!(seen[0][0].zones, ["drive", "yard"]);
+    assert!(seen[0][0].alert);
+}
+
+#[test]
+fn an_areas_missing_class_limits_use_the_camera_sizes() {
+    for limits in [vec![], person_sizes(0.0, 100.0)] {
+        let mut s = settings(vec![Zone {
+            size_limits: limits,
+            ..area("road", 0.0, 1.0)
+        }]);
+        s.classes[1].min_size = 4.0;
+        s.classes[1].max_size = 6.0;
+        let small = car_at(0.1, 0.9); // 3%
+        let good = found(2, "car", 0.9, [0.4, 0.5, 0.2, 0.25]);
+        let large = found(2, "car", 0.9, [0.7, 0.5, 0.2, 0.4]);
+        let mut objects = Objects::new();
+        let seen = run(&mut objects, &s, 0, &vec![vec![small, good, large]; 2]);
+        assert_eq!(objects.seen().count(), 1);
+        assert_eq!(seen[1].len(), 1);
+        assert_eq!(seen[1][0].zones, ["road"]);
+    }
+}
+
+#[test]
+fn a_box_too_small_for_an_area_does_not_build_up_its_time_or_enter_it() {
+    let mut s = settings(vec![Zone {
+        size_limits: person_sizes(2.0, 4.0),
+        frames: 3,
+        loiter_sec: 1.0,
+        ..area("drive", 0.0, 1.0)
+    }]);
+    s.classes[0].min_size = 1.0;
+    let small = person_at(0.1, 0.9);
+    let larger = found(0, "person", 0.9, [0.1, 0.3, 0.1, 0.3]);
+    let mut objects = Objects::new();
+    let seen = run(
+        &mut objects,
+        &s,
+        0,
+        &[
+            vec![larger.clone()],
+            vec![larger.clone()],
+            vec![small],
+            vec![larger.clone()],
+            vec![larger.clone()],
+            vec![larger],
+        ],
+    );
+    assert!(seen[..5].iter().all(Vec::is_empty));
+    assert_eq!(seen[5][0].zones, ["drive"]);
+    assert!(seen[5][0].alert);
+    assert_eq!(objects.seen().count(), 1);
+}
+
+#[test]
+fn camera_sized_boxes_can_count_globally_after_entering_an_area() {
+    let mut s = settings(vec![Zone {
+        size_limits: person_sizes(2.0, 4.0),
+        ..area("drive", 0.0, 1.0)
+    }]);
+    s.classes[0].min_size = 1.0;
+    let larger = found(0, "person", 0.9, [0.1, 0.3, 0.1, 0.3]);
+    let mut objects = Objects::new();
+    let seen = run(
+        &mut objects,
+        &s,
+        0,
+        &[
+            vec![larger.clone()],
+            vec![larger],
+            vec![person_at(0.1, 0.9)],
+        ],
+    );
+    assert_eq!(seen[1][0].zones, ["drive"]);
+    assert_eq!(seen[2][0].object, seen[1][0].object);
+    assert!(seen[2][0].zones.is_empty());
+    assert!(seen[2][0].alert, "it has already entered the alert area");
+}
+
+#[test]
+fn small_boxes_in_an_area_still_need_its_rules_when_events_are_allowed_everywhere() {
+    let mut s = settings(vec![Zone {
+        size_limits: person_sizes(0.5, 2.0),
+        frames: 3,
+        events: false,
+        ..area("gate", 0.0, 0.5)
+    }]);
+    s.classes[0].min_size = 2.0;
+    let mut objects = Objects::new();
+    let seen = run(&mut objects, &s, 0, &vec![vec![person_at(0.1, 0.9)]; 3]);
+    assert!(seen[..2].iter().all(Vec::is_empty));
+    assert_eq!(seen[2][0].zones, ["gate"]);
+    let outside = run(&mut objects, &s, 1500, &[vec![person_at(0.7, 0.9)]]);
+    assert!(outside[0].is_empty());
+    assert_eq!(objects.seen().count(), 0);
+}
+
+#[test]
+fn an_area_size_override_still_needs_confidence_shape_and_an_applicable_watched_area() {
+    let mut s = settings(vec![
+        Zone {
+            size_limits: person_sizes(0.0, 100.0),
+            ..area("gate", 0.0, 0.4)
+        },
+        Zone {
+            classes: vec!["car".into()],
+            size_limits: person_sizes(0.0, 100.0),
+            ..area("road", 0.4, 0.6)
+        },
+        Zone {
+            kind: ZoneKind::Exclude,
+            size_limits: person_sizes(0.0, 100.0),
+            ..area("tree", 0.2, 0.3)
+        },
+    ]);
+    s.classes[0].min_size = 2.0;
+    s.classes[0].min_ratio = 0.1;
+    s.classes[0].max_ratio = 1.0;
+    let detections = vec![
+        person_at(0.1, 0.9),
+        person_at(0.1, 0.4),
+        found(0, "person", 0.9, [0.05, 0.3, 0.2, 0.05]),
+        person_at(0.2, 0.9),
+        person_at(0.45, 0.9),
+        person_at(0.7, 0.9),
+    ];
+    let kept = crate::detector::keep(detections, &s);
+    assert_eq!(kept, [person_at(0.1, 0.9)]);
 }
 
 #[test]

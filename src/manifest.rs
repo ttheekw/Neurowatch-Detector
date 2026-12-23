@@ -248,7 +248,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                 "description": "Areas to watch or to ignore. An object is where it stands, at the middle of its box's bottom edge. An object standing in an ignored area is ignored. Objects outside the watched areas are still followed and shown greyed; each watched area's own settings decide what counts.",
                 "items": {
                     "type": "object", "required": ["id", "points"],
-                    "x-nw-order": ["classes", "frames", "loiter_sec", "min_speed_kmh", "sides_m",
+                    "x-nw-order": ["classes", "size_limits", "frames", "loiter_sec", "min_speed_kmh", "sides_m",
                                    "events", "alerts"],
                     "properties": {
                         "id": {"type": "string", "minLength": 1},
@@ -260,6 +260,29 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                             "items": class_list["items"].clone(), "x-nw-zone-kinds": include,
                             "title": "Applies to",
                             "description": "The kinds of object this area counts. None chosen: every kind."
+                        },
+                        "size_limits": {
+                            "type": "array", "uniqueItems": true, "default": [],
+                            "x-nw-zone-kinds": include,
+                            "title": "Box sizes",
+                            "description": "The smallest and largest boxes this area counts for each kind of object. Kinds without their own limits here use the camera's limits.",
+                            "items": {
+                                "type": "object", "required": ["id"],
+                                "x-nw-order": ["min_size", "max_size"],
+                                "properties": {
+                                    "id": {"enum": ids, "x-nw-labels": labels},
+                                    "min_size": {
+                                        "type": "number", "minimum": 0, "maximum": 100, "default": 0,
+                                        "title": "Smallest (% of picture)",
+                                        "description": "Boxes smaller than this share of the picture do not count in this area. 0: no limit."
+                                    },
+                                    "max_size": {
+                                        "type": "number", "minimum": 0, "maximum": 100, "default": 100,
+                                        "title": "Largest (% of picture)",
+                                        "description": "Boxes larger than this share of the picture do not count in this area. 100: no limit."
+                                    }
+                                }
+                            }
                         },
                         "frames": {
                             "type": "integer", "minimum": 1, "maximum": 30, "default": 3,
@@ -325,6 +348,7 @@ mod tests {
         let per_area = &props["zones"]["items"]["properties"];
         for key in [
             "classes",
+            "size_limits",
             "frames",
             "loiter_sec",
             "min_speed_kmh",
@@ -361,6 +385,38 @@ mod tests {
         let settings = crate::settings::validate(&serde_json::json!({}), &classes).unwrap();
         assert_eq!(settings.classes[0].confirm, 70);
         assert_eq!(settings.alert_classes, ["person", "car"]);
+    }
+
+    #[test]
+    fn an_areas_box_sizes_use_the_models_classes_and_the_same_limits_as_the_camera() {
+        let list =
+            ClassList::parse(r#"{"name": "T", "classes": [{"id": "ball", "label": "Ball"}]}"#)
+                .unwrap();
+        let schema = config_schema(&list);
+        let camera = &schema["properties"]["classes"]["items"]["properties"];
+        let area = &schema["properties"]["zones"]["items"];
+        assert!(area["x-nw-order"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("size_limits")));
+        let limits = &area["properties"]["size_limits"];
+        assert_eq!(limits["type"], "array");
+        assert_eq!(limits["uniqueItems"], true);
+        assert_eq!(limits["default"], json!([]));
+        let item = &limits["items"];
+        assert_eq!(item["type"], "object");
+        assert_eq!(item["required"], json!(["id"]));
+        assert_eq!(item["x-nw-order"], json!(["min_size", "max_size"]));
+        let properties = &item["properties"];
+        assert_eq!(properties["id"], camera["id"]);
+        assert_eq!(properties["id"]["enum"], json!(["ball"]));
+        assert_eq!(properties["id"]["x-nw-labels"]["ball"], "Ball");
+        for size in ["min_size", "max_size"] {
+            for key in ["type", "minimum", "maximum", "default", "title"] {
+                assert_eq!(properties[size][key], camera[size][key], "{size}.{key}");
+            }
+            assert!(properties[size]["description"].is_string());
+        }
     }
 
     #[test]

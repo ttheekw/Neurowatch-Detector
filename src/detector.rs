@@ -676,10 +676,9 @@ fn check_agrees(plan: &Plan, size: usize, runner: OrtRunner) -> Result<OrtRunner
     Ok(runner)
 }
 
-/// The detections a camera's settings keep: chosen classes, each confident
-/// enough for its own setting, standing in a watched place.
 /// The sightings worth tracking: a chosen class at or above its confidence,
-/// with an allowed size and shape, not standing in an ignored area. Whether
+/// with a shape the camera allows and a size the camera or a watched area
+/// allows, not standing in an ignored area. Whether
 /// a watched area is needed is decided per object, later (`crate::objects`):
 /// an object outside one is still followed and drawn.
 pub fn keep(detections: Vec<Detection>, settings: &DetectSettings) -> Vec<Detection> {
@@ -687,7 +686,16 @@ pub fn keep(detections: Vec<Detection>, settings: &DetectSettings) -> Vec<Detect
         .into_iter()
         .filter(|d| {
             settings.class(&d.id).is_some_and(|choice| {
-                d.score >= f32::from(choice.confidence) / 100.0 && choice.fits(d.rect)
+                d.score >= f32::from(choice.confidence) / 100.0
+                    && choice.fits_shape(d.rect)
+                    && (choice.fits_size(d.rect) || {
+                        let (x, y) = d.foot();
+                        settings.watched_zones().any(|zone| {
+                            zone.applies_to(&d.id)
+                                && zone.contains(x, y)
+                                && zone.fits_size(choice, d.rect)
+                        })
+                    })
             })
         })
         .filter(|d| {
@@ -901,6 +909,7 @@ pub(crate) mod tests {
             kind,
             points,
             classes: vec![],
+            size_limits: vec![],
             frames: 3,
             loiter_sec: 0.0,
             min_speed_kmh: 0.0,

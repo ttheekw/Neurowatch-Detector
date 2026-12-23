@@ -8,7 +8,8 @@
 //!   edge) has been inside the area for the area's `frames` pictures in a row,
 //!   for at least its `loiter_sec`, at least at its `min_speed_kmh` (a
 //!   4-corner area with its real side lengths gives ground speed), and the
-//!   area applies to its class.
+//!   area applies to its class and allows its box's size. An object whose
+//!   size the camera does not allow counts only while it counts in an area.
 //! - **Raises an event:** with any area marked `events`, only an object that
 //!   has been in one of them; **an alert:** its class is an alert class and,
 //!   with any area marked `alerts`, it has been in one of them.
@@ -153,7 +154,7 @@ impl Objects {
     pub fn presence(&self, settings: &DetectSettings, now_ms: i64) -> Vec<Presence> {
         let watched: Vec<&Zone> = settings.watched_zones().collect();
         self.seen()
-            .filter(|object| object.counts(&watched, now_ms))
+            .filter(|object| object.counts(settings, &watched, now_ms))
             .map(|object| Presence {
                 object: object.id,
                 kind: object.kind.to_string(),
@@ -177,7 +178,7 @@ impl Objects {
     /// Whether this object, seen now, counts towards its event.
     pub fn counts(&self, object: &Object, settings: &DetectSettings, now_ms: i64) -> bool {
         let watched: Vec<&Zone> = settings.watched_zones().collect();
-        object.counts(&watched, now_ms)
+        object.counts(settings, &watched, now_ms)
     }
 
     /// For each detection, the object it continues (`None`: a new object).
@@ -262,9 +263,8 @@ impl Object {
 
     /// Apply the settings' rules to this picture's sighting.
     fn judge(&mut self, settings: &DetectSettings, watched: &[&Zone], now_ms: i64) {
-        let confirm = settings
-            .class(&self.kind)
-            .map_or(crate::settings::DEFAULT_CONFIRM, |choice| choice.confirm);
+        let choice = settings.class(&self.kind);
+        let confirm = choice.map_or(crate::settings::DEFAULT_CONFIRM, |choice| choice.confirm);
         self.confirmed |= median(&self.scores) >= f32::from(confirm) / 100.0;
         self.stationary = settings.stationary_after_sec > 0.0
             && now_ms.saturating_sub(self.rest.1)
@@ -274,7 +274,10 @@ impl Object {
         }
         let (x, y) = self.foot();
         for (zone, state) in watched.iter().zip(self.areas.iter_mut()) {
-            if zone.applies_to(&self.kind) && zone.contains(x, y) {
+            if zone.applies_to(&self.kind)
+                && zone.contains(x, y)
+                && choice.is_some_and(|choice| zone.fits_size(choice, self.rect))
+            {
                 if state.run == 0 {
                     state.since_ms = now_ms;
                 }
@@ -302,8 +305,15 @@ impl Object {
         )
     }
 
-    fn counts(&self, watched: &[&Zone], now_ms: i64) -> bool {
+    fn counts(&self, settings: &DetectSettings, watched: &[&Zone], now_ms: i64) -> bool {
         if !self.seen_now || !self.confirmed || !self.entered_events {
+            return false;
+        }
+        if !settings
+            .class(&self.kind)
+            .is_some_and(|choice| choice.fits_size(self.rect))
+            && !self.areas.iter().any(|state| state.counts)
+        {
             return false;
         }
         if !self.stationary {
