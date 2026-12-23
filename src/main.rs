@@ -62,7 +62,7 @@ salted PBKDF2 hashes; a running daemon applies changes within 2 s.
 const MODELS_USAGE: &str = "\
 nw-detect models: run your own models beside the built-in one. What they detect
 appears under What to detect in each camera's settings; a camera runs only the
-models it chose something of. Restart the plugin after a change.
+models it chose something of. A running plugin follows changes within seconds.
 
   add FILE [--name NAME] [--classes FILE]
         check an ONNX model and copy it in: YOLOX, YOLOv5, v7, v8, v9, v10, v11,
@@ -112,7 +112,7 @@ fn models_command(mut args: Vec<String>) -> anyhow::Result<()> {
                 "Names and starting confidences: {}",
                 folder.join(format!("{id}.json")).display()
             );
-            println!("{RESTART}");
+            println!("{FOLLOWED}");
         }
         ["list"] => {
             let files = nw_detect::models::files(&folder);
@@ -150,7 +150,7 @@ fn models_command(mut args: Vec<String>) -> anyhow::Result<()> {
         ["remove", id] => {
             nw_detect::models::remove(&folder, id)?;
             println!("Removed \"{id}\"");
-            println!("{RESTART}");
+            println!("{FOLLOWED}");
         }
         [] | ["--help" | "-h" | "help"] => println!("{MODELS_USAGE}"),
         _ => anyhow::bail!("unknown models command\n\n{MODELS_USAGE}"),
@@ -158,8 +158,7 @@ fn models_command(mut args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-const RESTART: &str =
-    "Restart the plugin to use the change (the Linux package: systemctl --user restart nw-detect)";
+const FOLLOWED: &str = "A running plugin follows the change within a few seconds";
 
 fn main() -> anyhow::Result<()> {
     // Before any thread: glibc's malloc settings are process-wide.
@@ -180,6 +179,7 @@ fn main() -> anyhow::Result<()> {
     let mut model = None;
     let mut classes = None;
     let mut folder = models_dir();
+    let mut own_folder = false;
     let mut engine = engine_from_environment()?;
     let mut check_only = false;
     let mut args = std::env::args().skip(1);
@@ -216,6 +216,7 @@ fn main() -> anyhow::Result<()> {
                 ))
             }
             "--models" => {
+                own_folder = true;
                 folder = PathBuf::from(
                     args.next()
                         .ok_or_else(|| anyhow::anyhow!("--models needs a folder"))?,
@@ -329,6 +330,10 @@ fn main() -> anyhow::Result<()> {
             .collect();
         tracing::info!(fingerprint = %grouped.join(" "), "Plugin key");
     }
+    if !own_folder {
+        nw_detect::detector::set_followed();
+    }
+    nw_detect::library::watch(&folder)?;
     server::listen_with_identity(&address, options, std::sync::Arc::new(key), access)
 }
 

@@ -6,7 +6,8 @@
 //! cameras that chose one of its classes. A class of an added model has the
 //! id `<model id>__<class id>`, so two models may both know a "person".
 //!
-//! Files are only ever added on the plugin's own computer: nothing NeuroWatch
+//! Files are only ever added on the plugin's own computer (`nw-detect models`,
+//! or NeuroWatch's desktop app through [`crate::library`]): nothing NeuroWatch
 //! or its portal sends can make the plugin load one.
 use crate::classes::ClassList;
 use std::path::{Path, PathBuf};
@@ -235,7 +236,16 @@ pub fn add(
             class_file(name, &names)
         }
     };
-    let list = ClassList::parse(&text).map_err(|error| anyhow::anyhow!("class file: {error}"))?;
+    let mut list =
+        ClassList::parse(&text).map_err(|error| anyhow::anyhow!("class file: {error}"))?;
+    let mut text = text;
+    if list.name != name {
+        // The name given wins over the class file's own.
+        let mut file: serde_json::Value = serde_json::from_str(&text)?;
+        file["name"] = name.into();
+        text = serde_json::to_string_pretty(&file)?;
+        list.name = name.to_owned();
+    }
     let options = crate::engine::EngineOptions {
         device: crate::engine::Device::Cpu,
         ..Default::default()

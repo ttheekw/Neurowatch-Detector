@@ -107,6 +107,22 @@ fn device_description(runtime: bool) -> String {
     text
 }
 
+/// The models of `x-nw-models`. An added model's classes begin with `prefix`.
+fn models_offered() -> Vec<serde_json::Value> {
+    crate::detector::models()
+        .into_iter()
+        .map(|model| {
+            let prefix = if model.id.is_empty() {
+                String::new()
+            } else {
+                format!("{}{}", model.id, crate::models::SEPARATOR)
+            };
+            json!({"id": model.id, "name": model.name, "prefix": prefix, "state": model.state,
+                   "kinds": model.kinds, "start": model.start, "error": model.error})
+        })
+        .collect()
+}
+
 /// JSON Schema of a binding's settings (`crate::settings::DetectSettings`).
 fn config_schema(classes: &ClassList) -> serde_json::Value {
     let point = json!({"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -159,6 +175,11 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                 "description": "Choose what to look for. Every kind is recorded and listed; those with Alert on can also notify you.",
                 // The list below is shown as a switch on each kind's row.
                 "x-nw-alerts": "alert_classes",
+                // Whose classes these are: the form asks for the models first
+                // when there is more than one.
+                "x-nw-models": models_offered(),
+                // The desktop app may add models, on this computer.
+                "x-nw-add-models": crate::detector::followed(),
                 // Only what a new camera chooses: every other per-class rule
                 // takes its own field's default.
                 "default": defaults

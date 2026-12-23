@@ -20,6 +20,7 @@ pub mod detector;
 pub mod drawing;
 pub mod engine;
 pub mod gstreamer_runtime;
+pub mod library;
 pub mod manifest;
 pub mod memory;
 pub mod models;

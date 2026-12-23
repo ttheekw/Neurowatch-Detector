@@ -17,8 +17,8 @@ use crate::settings::DetectSettings;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use tract_onnx::prelude::*;
 
 /// The model built into the binary: YOLOX-Nano, 416×416.
@@ -235,55 +235,139 @@ impl Detectors {
 /// A model in the user's folder, or why it does not run. Its classes stay
 /// on offer either way, so cameras keep their settings for them.
 struct Added {
+    id: String,
     name: String,
+    /// The files it was read from, as they were.
+    stamp: Vec<Stamp>,
+    /// Its classes a camera starts with when it chooses this model.
+    start: Vec<String>,
     /// The index of its first class in the joined list.
     first: usize,
     count: usize,
-    process: Result<Process, String>,
+    process: Result<Arc<Process>, String>,
+}
+
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+fn stamp(path: &Path) -> Stamp {
+    std::fs::metadata(path).map_or((None, 0), |meta| (meta.modified().ok(), meta.len()))
+}
+
+/// A model of the plugin, as the settings form and `status.json` show it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ModelInfo {
+    /// Empty: the model the plugin was started with.
+    pub id: String,
+    pub name: String,
+    /// `ready` or `failed`.
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// How many kinds of object it knows.
+    pub kinds: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<&'static str>,
+    /// The side of its square input, in pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<usize>,
+    /// The class ids a camera starts with when it chooses this model.
+    #[serde(skip)]
+    pub start: Vec<String>,
+}
+
+/// Up to this many classes, choosing a model chooses them all.
+const START_WITH_ALL: usize = 10;
+
+/// The classes a camera starts with when it chooses an added model: its class
+/// file's own, else the everyday ones (`usual`) it knows, else all of a few.
+fn start_of(id: &str, list: &ClassList, usual: &ClassList) -> Vec<String> {
+    let named = |chosen: &dyn Fn(&crate::classes::Class) -> bool| -> Vec<String> {
+        list.iter()
+            .filter(|class| chosen(class))
+            .map(|class| format!("{id}{}{}", crate::models::SEPARATOR, class.id))
+            .collect()
+    };
+    let own = named(&|class| class.default);
+    if !own.is_empty() {
+        return own;
+    }
+    let everyday = named(&|class| usual.find(&class.id).is_some_and(|c| c.default));
+    if !everyday.is_empty() {
+        return everyday;
+    }
+    named(&|_| list.len() <= START_WITH_ALL)
 }
 
 /// Every model of the plugin.
 struct Catalogue {
-    base: Process,
+    base: Arc<Process>,
     added: Vec<Added>,
+    /// Files that could not even be listed: `(id, why)`.
+    unread: Vec<(String, String)>,
+    folder: Option<PathBuf>,
     classes: Arc<ClassList>,
 }
 
 impl Catalogue {
-    fn new(base: Process, folder: Option<&Path>, options: &EngineOptions) -> Self {
+    /// `before`: the catalogue this one replaces, whose unchanged models are
+    /// kept as they are, loaded.
+    fn new(base: Arc<Process>, folder: Option<&Path>, before: Option<&Self>) -> Self {
+        let options = &base.options;
         let mut lists: Vec<(String, ClassList)> = Vec::new();
+        let mut unread = Vec::new();
         let mut added = Vec::new();
         let mut first = base.model.classes.len();
         for (id, path) in folder.map(crate::models::files).unwrap_or_default() {
             let list = match ClassList::load(&crate::classes::beside(&path)) {
                 Ok(list) => list,
                 Err(error) => {
-                    tracing::error!(model = %id, error = %format!("{error:#}"), "Model not loaded");
+                    let error = format!("{error:#}");
+                    tracing::error!(model = %id, %error, "Model not loaded");
+                    unread.push((id, error));
                     continue;
                 }
             };
             if first + list.len() > crate::models::MAX_CLASSES {
-                tracing::error!(model = %id, "Model not loaded: the models have more than {} classes together", crate::models::MAX_CLASSES);
+                let error = format!(
+                    "the models have more than {} classes together",
+                    crate::models::MAX_CLASSES
+                );
+                tracing::error!(model = %id, %error, "Model not loaded");
+                unread.push((id, error));
                 continue;
             }
+            let stamp = vec![stamp(&path), stamp(&crate::classes::beside(&path))];
+            let kept = before.and_then(|before| {
+                let same = before
+                    .added
+                    .iter()
+                    .find(|a| a.id == id && a.stamp == stamp)?;
+                same.process.as_ref().ok().map(Arc::clone)
+            });
             // A model that upsets its loader must not take the others down.
-            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let bytes = std::fs::read(&path)?;
-                let model = Model::load_with(&bytes, list.name.clone(), list.clone(), options)?;
-                anyhow::Ok(Process::new(
-                    Arc::new(model),
-                    Cow::Owned(bytes),
-                    options.clone(),
-                ))
-            }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("the file cannot be read as a model")))
-            .map_err(|error| format!("{error:#}"));
+            let load = || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let bytes = std::fs::read(&path)?;
+                    let model = Model::load_with(&bytes, list.name.clone(), list.clone(), options)?;
+                    anyhow::Ok(Arc::new(Process::new(
+                        Arc::new(model),
+                        Cow::Owned(bytes),
+                        options.clone(),
+                    )))
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the file cannot be read as a model")))
+                .map_err(|error| format!("{error:#}"))
+            };
+            let loaded = kept.map_or_else(load, Ok);
             match &loaded {
                 Ok(process) => tracing::info!(model = %id, classes = list.len(),
                     input = process.model.size, layout = process.model.layout.shown(), "Added model loaded"),
                 Err(error) => tracing::error!(model = %id, %error, "Model not loaded"),
             }
             added.push(Added {
+                stamp,
+                start: start_of(&id, &list, &base.model.classes),
+                id: id.clone(),
                 name: list.name.clone(),
                 first,
                 count: list.len(),
@@ -302,17 +386,50 @@ impl Catalogue {
         Self {
             base,
             added,
+            unread,
+            folder: folder.map(Path::to_owned),
             classes,
         }
     }
 
+    fn models(&self) -> Vec<ModelInfo> {
+        let of = |id: &str, name: &str, model: &Model, start| ModelInfo {
+            id: id.into(),
+            name: name.into(),
+            state: "ready",
+            error: None,
+            kinds: model.classes.len(),
+            layout: Some(model.layout.shown()),
+            input: Some(model.size),
+            start,
+        };
+        let failed = |id: &str, name: &str, kinds, error: &str| ModelInfo {
+            id: id.into(),
+            name: name.into(),
+            state: "failed",
+            error: Some(error.into()),
+            kinds,
+            layout: None,
+            input: None,
+            start: Vec::new(),
+        };
+        let base = &self.base.model;
+        let start = DetectSettings::default_classes(&base.classes)
+            .into_iter()
+            .map(|choice| choice.id)
+            .collect();
+        std::iter::once(of("", &base.name, base, start))
+            .chain(self.added.iter().map(|a| match &a.process {
+                Ok(process) => of(&a.id, &a.name, &process.model, a.start.clone()),
+                Err(why) => failed(&a.id, &a.name, a.count, why),
+            }))
+            .chain(self.unread.iter().map(|(id, why)| failed(id, id, 0, why)))
+            .collect()
+    }
+
     /// The models `settings` chose classes of.
-    fn for_camera(
-        &'static self,
-        settings: &DetectSettings,
-        again: bool,
-    ) -> anyhow::Result<Detectors> {
-        let run = |process: &'static Process| {
+    fn for_camera(&self, settings: &DetectSettings, again: bool) -> anyhow::Result<Detectors> {
+        let run = |process: &Arc<Process>| {
             process.model_for(settings.device, usize::from(settings.threads), again)
         };
         let chosen: Vec<usize> = settings
@@ -372,7 +489,54 @@ struct Process {
     slots: Mutex<HashMap<Device, Weak<Slot>>>,
 }
 
-static SHARED: OnceLock<Catalogue> = OnceLock::new();
+static SHARED: RwLock<Option<Arc<Catalogue>>> = RwLock::new(None);
+/// Counts the catalogues installed: a session that began under another one
+/// has told NeuroWatch an outdated list of classes.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn current() -> Option<Arc<Catalogue>> {
+    SHARED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Changes whenever the models do.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// Read the folder of added models again. Unchanged ones stay loaded;
+/// cameras keep the models they run until they are bound again.
+pub fn reload() {
+    let Some(before) = current() else { return };
+    let after = Catalogue::new(
+        Arc::clone(&before.base),
+        before.folder.as_deref(),
+        Some(&before),
+    );
+    *SHARED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(after));
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Every model: the one the plugin was started with first, then the added.
+pub fn models() -> Vec<ModelInfo> {
+    started().map(|all| all.models()).unwrap_or_default()
+}
+
+/// Whether added models are followed while the plugin runs, from the folder
+/// NeuroWatch's desktop app knows ([`crate::library`]).
+static FOLLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_followed() {
+    FOLLOWED.store(true, Ordering::Release);
+}
+
+pub fn followed() -> bool {
+    FOLLOWED.load(Ordering::Acquire)
+}
 
 /// Load the model once for the whole process: the built-in one, or a YOLOX
 /// ONNX export at `path` with its class file (`classes`, else `path` with
@@ -410,14 +574,14 @@ fn catalogue(
     classes: Option<&Path>,
     folder: Option<&Path>,
     options: &EngineOptions,
-) -> anyhow::Result<&'static Catalogue> {
-    if let Some(all) = SHARED.get() {
+) -> anyhow::Result<Arc<Catalogue>> {
+    if let Some(all) = current() {
         return Ok(all);
     }
     // One load at a time: threads that arrive together share the first's.
     static LOADING: Mutex<()> = Mutex::new(());
     let _loading = locked(&LOADING);
-    if let Some(all) = SHARED.get() {
+    if let Some(all) = current() {
         return Ok(all);
     }
     let (bytes, name, list) = match path {
@@ -445,9 +609,12 @@ fn catalogue(
         }
     };
     let model = Arc::new(Model::load_with(&bytes, name, list, options)?);
-    let base = Process::new(model, bytes, options.clone());
-    let all = Catalogue::new(base, folder, options);
-    Ok(SHARED.get_or_init(|| all))
+    let base = Arc::new(Process::new(model, bytes, options.clone()));
+    let all = Arc::new(Catalogue::new(base, folder, None));
+    *SHARED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&all));
+    Ok(all)
 }
 
 impl Process {
@@ -471,7 +638,7 @@ impl Process {
     /// and on `threads` CPU threads (0: likewise). An accelerator not used
     /// yet is loaded in the background; `again` also loads one that failed.
     fn model_for(
-        &'static self,
+        self: &Arc<Self>,
         device: Device,
         threads: usize,
         again: bool,
@@ -501,7 +668,7 @@ impl Process {
         }))
     }
 
-    fn slot(&'static self, device: Device, again: bool) -> Arc<Slot> {
+    fn slot(self: &Arc<Self>, device: Device, again: bool) -> Arc<Slot> {
         let device = match device {
             Device::Auto => self.options.device,
             chosen => chosen,
@@ -541,13 +708,14 @@ impl Process {
         drop(slots);
         if load {
             let loading = Arc::clone(&slot);
+            let process = Arc::clone(self);
             let started = std::thread::Builder::new()
                 .name("detect-engine".into())
                 .spawn(move || {
-                    let model = &self.model;
+                    let model = &process.model;
                     loading.load(
-                        &self.bytes,
-                        &self.options,
+                        &process.bytes,
+                        &process.options,
                         &model.plan,
                         model.size,
                         model.layout,
@@ -579,7 +747,7 @@ pub fn shared() -> anyhow::Result<Arc<Model>> {
     install(None, None)
 }
 
-fn started() -> anyhow::Result<&'static Catalogue> {
+fn started() -> anyhow::Result<Arc<Catalogue>> {
     catalogue(None, None, None, &EngineOptions::default())
 }
 
@@ -889,7 +1057,12 @@ impl Model {
 
 /// What an ONNX file's metadata says under `key` (YOLO exports: `names`).
 pub(crate) fn exported(bytes: &[u8], key: &str) -> anyhow::Result<Option<String>> {
-    let model = tract_onnx::onnx().model_for_read(&mut std::io::Cursor::new(bytes))?;
+    let model = tract_onnx::onnx()
+        .model_for_read(&mut std::io::Cursor::new(bytes))
+        .map_err(|error| {
+            tracing::debug!(?error, "Not read as ONNX");
+            anyhow::anyhow!("the file is damaged, or is not an ONNX model")
+        })?;
     Ok(model
         .properties
         .get(&format!("onnx.metadata_props.{key}"))
@@ -1344,8 +1517,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let base = Process::new(Arc::new(model), Cow::Borrowed(BUILT_IN), options.clone());
-        let all: &'static Catalogue =
-            Box::leak(Box::new(Catalogue::new(base, Some(&folder), &options)));
+        let all = Catalogue::new(Arc::new(base), Some(&folder), None);
         std::fs::remove_dir_all(&folder).unwrap();
 
         // Every class on offer, the broken model's too: settings stay whole.
@@ -1522,14 +1694,14 @@ pub(crate) mod tests {
         accelerator
     }
 
-    fn process_of(options: EngineOptions) -> &'static Process {
+    fn process_of(options: EngineOptions) -> Arc<Process> {
         let classes = ClassList::built_in().unwrap();
         let model = Model::load_with(BUILT_IN, "m".into(), classes, &options).unwrap();
-        Box::leak(Box::new(Process::new(
+        Arc::new(Process::new(
             Arc::new(model),
             Cow::Borrowed(BUILT_IN),
             options,
-        )))
+        ))
     }
 
     #[test]

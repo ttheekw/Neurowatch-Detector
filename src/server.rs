@@ -146,6 +146,7 @@ fn serve_inner<R: Read, W: Write + Send + 'static>(
         ended: AtomicBool::new(false),
         admission: Mutex::new(None),
         authorized: AtomicBool::new(false),
+        models: crate::detector::generation(),
     });
     if let Err(error) = watch.spawn(options.silence_limit, capabilities.close.clone()) {
         tracing::error!(%error, "Could not watch the session");
@@ -210,6 +211,8 @@ struct Watch {
     admission: Mutex<Option<Admission>>,
     /// Signed in (`authenticate` accepted).
     authorized: AtomicBool,
+    /// The models the session's manifest was made for.
+    models: u64,
 }
 
 /// Sessions served at once, sessions not signed in yet, and how long one may
@@ -270,13 +273,18 @@ impl Watch {
                     .is_ok_and(|a| a.as_ref().is_some_and(Admission::revoked));
                 let late = !watch.authorized.load(Ordering::Acquire)
                     && watch.start.elapsed() >= AUTHENTICATE_WITHIN;
-                if silent < silence && !revoked && !late {
+                // NeuroWatch asks for the manifest once per connection: a new
+                // one tells it the classes, and binds the cameras again.
+                let outdated = watch.models != crate::detector::generation();
+                if silent < silence && !revoked && !late && !outdated {
                     continue;
                 }
                 if revoked {
                     tracing::info!("Access code revoked; closing the connection");
                 } else if late {
                     tracing::info!("The peer did not sign in; closing the connection");
+                } else if outdated {
+                    tracing::info!("The models changed; NeuroWatch connects again");
                 } else {
                     tracing::info!(
                         silent_s = silent.as_secs(),
@@ -872,6 +880,7 @@ mod limit_tests {
             ended: AtomicBool::new(false),
             admission: Mutex::new(None),
             authorized: AtomicBool::new(false),
+            models: crate::detector::generation(),
         });
         let flag = Arc::clone(&closed);
         watch

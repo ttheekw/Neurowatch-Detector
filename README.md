@@ -355,18 +355,26 @@ sheep, cow, elephant, bear, zebra and giraffe, each at the old confidence.
 ### Your own models
 
 Add as many as 16 models of your own. They run beside the built-in one, on the same pictures, so
-one camera can look for people with the built-in model and forklifts with yours:
+one camera can look for people with the built-in model and forklifts with yours.
+
+In NeuroWatch, on the computer this plugin runs on: **Plugins** → **NeuroWatch Detect** → **Models** →
+**Add Model…**. Choose the file and name it. The plugin checks it and loads it while it runs; the list
+says **Ready**, or why the model can't be used. (This needs the NeuroWatch version that has the
+Models list.) Or on the command line:
 
 ```bash
 nw-detect models add forklifts.onnx --name "Site model"   # checks it, then copies it in
 nw-detect models list
 nw-detect models remove site_model
-systemctl --user restart nw-detect                        # restart the plugin after a change
 ```
 
-(The Linux packages install the program as `/opt/nw-detect/bin/nw-detect`.) What the model detects
-then appears under **What to detect** in every camera's settings, in NeuroWatch and the web portal,
-with the same confidence, size, area and alert settings as any other kind. A kind two models know is
+(The Linux packages install the program as `/opt/nw-detect/bin/nw-detect`.) A running plugin takes a
+change in within seconds, without a restart; its cameras pause for a moment as NeuroWatch connects
+again. With `--models DIR` it reads the folder only at start.
+
+**Choose a camera's models** in its settings, in NeuroWatch and the web portal: under **What to
+detect**, tick the models it uses, then what each looks for, with the same confidence, size, area and
+alert settings as any other kind. A kind two models know is
 listed twice, the added one with its model's name: `Person (Site model)`. Choose the one you want;
 choosing both gives an event from each.
 

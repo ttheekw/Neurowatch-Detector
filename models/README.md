@@ -55,6 +55,14 @@ events a class of an added model is `<id>__<class id>`, so removing or adding
 models never changes what another class means. `default` in an added model's
 class file is ignored: no camera changes until someone chooses.
 
+While the plugin runs it follows that folder (`src/library.rs`) and says how
+each model is in `status.json`. A program on the same computer (NeuroWatch's
+Plugins page) hands a model over in `incoming/`: `<token>.onnx`, an optional
+`<token>.classes.json`, then `<token>.request.json` (`{"name": "Site model"}`);
+the token is letters and digits. The plugin checks it as `models add` does and
+deletes the request once it is loaded, or leaves `<token>.error.json`
+(`name`, `error`). Nothing a recorder sends can add a model.
+
 The input must be `[1, 3, N, N]`, N a fixed multiple of 32. The output says which
 kind of model it is, with `cells` = (N/8)² + (N/16)² + (N/32)²:
 
