@@ -278,8 +278,7 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 
 | Setting | Default | What it does |
 |---|---|---|
-| Detect | Person, Car | Which of the model's classes to look for. Per class: **Confidence** (10–95%, starting at 50%: a single sighting below it is ignored), **Confirmed at** (70%: see below), smallest and largest box (% of the picture) and narrowest and widest box (width ÷ height) |
-| Alerts for | Person, Car | Events of these classes are alerts; the others are detections, recorded and listed but never sending alerts |
+| What to detect | Person, Car | Which of the model's classes to look for. Per class: **Confidence** (10–95%, starting at 50%: a single sighting below it is ignored), **Alert** (on for Person and Car: its events are alerts; off: detections, recorded and listed but never sending alerts) and, under **Fine-tune**, **Confirmed at** (70%: see below), smallest and largest box (% of the picture) and narrowest and widest box (width ÷ height). NeuroWatch versions that do not know this layout show the alerts as a list of their own, **Alerts for** |
 | Minimum duration | 1 s | An object counting for less is not reported |
 | Ends after | 10 s | An object's event ends once it has not counted this long |
 | Stationary after | 10 s | An object that has not moved this long no longer starts or keeps an event (0: never) |
@@ -295,11 +294,11 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 smallest and largest box in that area, as percentages of the whole picture. For example,
 a distant gate may count people from 0.5% of the picture, while a driveway near the camera
 may count them from 3%. Each entry sets both limits (smallest defaults to 0%, largest to
-100%). Kinds without an entry use their limits under *Detect*. In overlapping areas each
+100%). Kinds without an entry use their limits under *What to detect*. In overlapping areas each
 area checks its own limits. The camera's size limits apply to objects outside the watched
 areas and to counting objects anywhere on the picture. An object outside those size limits
 can still be followed and count in an area that accepts its size, as long as it meets the
-area's other rules. Confidence and box width ÷ height still come from *Detect*, and ignored
+area's other rules. Confidence and box width ÷ height still come from *What to detect*, and ignored
 areas still ignore the kinds they apply to.
 
 An object standing in any ignored area that applies to its kind is ignored. For example, draw a
@@ -315,12 +314,12 @@ decides on each:
 2. **In a watched area:** it has stood in the area for the area's *pictures in a row*, for its
    *loitering time*, at least at its *minimum speed*, the area applies to its class, and
    its box has a size the area allows.
-3. **Raises an event:** with any area marked *Events need this area*, only after it has been in
+3. **Raises an event:** with any area marked *Only record events from here*, only after it has been in
    one of them (it still counts after leaving if its box fits the camera's limits).
    Objects outside that fit the camera's limits are still followed and drawn, greyed
    until they count.
-4. **Alert or detection:** an alert when its class is in *Alerts for* and, with any area marked
-   *Alerts need this area*, it has been in one of them; otherwise a detection. A detection
+4. **Alert or detection:** an alert when its class has *Alert* on and, with any area marked
+   *Only alert from here*, it has been in one of them; otherwise a detection. A detection
    becomes an alert when such an object comes. NeuroWatch's alert rules fire on alerts only.
 5. **Stationary:** after *Stationary after* without moving, it no longer starts or keeps an event,
    and counts again once it moves. In an area with a loitering time a person keeps its event

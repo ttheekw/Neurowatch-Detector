@@ -147,14 +147,17 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         // The order the settings form shows them in (JSON objects lose theirs).
-        "x-nw-order": ["classes", "alert_classes", "min_duration_sec", "cooldown_sec",
-                       "stationary_after_sec", "zones", "analysis_fps", "low_cpu", "motion_only", "device", "threads", "decoder"],
+        // What to detect and where come first; `x-nw-section` folds the rest away.
+        "x-nw-order": ["classes", "alert_classes", "zones", "min_duration_sec", "cooldown_sec",
+                       "stationary_after_sec", "analysis_fps", "low_cpu", "motion_only", "device", "threads", "decoder"],
         "properties": {
             "classes": {
                 "type": "array", "x-nw-widget": "nw:classes", "uniqueItems": true,
                 "maxItems": classes.len().max(1),
-                "title": "Detect",
-                "description": "What to look for, and how sure the detector must be of each. Each one is its own event; the ones under Alerts for also raise alerts.",
+                "title": "What to detect",
+                "description": "Choose what to look for. Every kind is recorded and listed; those with Alert on can also notify you.",
+                // The list below is shown as a switch on each kind's row.
+                "x-nw-alerts": "alert_classes",
                 // Only what a new camera chooses: every other per-class rule
                 // takes its own field's default.
                 "default": defaults
@@ -170,43 +173,44 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                             "type": "integer", "minimum": 10, "maximum": 95,
                             "default": crate::classes::DEFAULT_CONFIDENCE,
                             "title": "Confidence (%)",
-                            "description": "A single sighting scored below this is ignored.",
+                            "description": "How sure the detector must be of one sighting. Lower finds more and makes more mistakes.",
+                            "x-nw-ends": ["Finds more", "Fewer mistakes"],
                             "x-nw-defaults": starts
                         },
                         "confirm": {
                             "type": "integer", "minimum": 10, "maximum": 99,
                             "default": crate::settings::DEFAULT_CONFIRM,
-                            "title": "Confirmed at (%)",
-                            "description": "An object counts once the middle of its recent scores reaches this (counting missing scores as zero until there are three), so one lucky sighting cannot start an event and one weak sighting cannot end one."
+                            "title": "Confirmed at (%)", "x-nw-advanced": true,
+                            "description": "How sure it must be over several sightings before an event starts, so one lucky sighting cannot start one. Raise it if you get false events."
                         },
                         "min_size": {
                             "type": "number", "minimum": 0, "maximum": 100, "default": 0,
-                            "title": "Smallest (% of picture)",
+                            "title": "Smallest (% of picture)", "x-nw-advanced": true,
                             "description": "Boxes smaller than this share of the picture are ignored, such as a 'person' that is really a distant sign. 0: no limit."
                         },
                         "max_size": {
                             "type": "number", "minimum": 0, "maximum": 100, "default": 100,
-                            "title": "Largest (% of picture)",
+                            "title": "Largest (% of picture)", "x-nw-advanced": true,
                             "description": "Boxes larger than this share of the picture are ignored, such as a 'person' the size of a car. 100: no limit."
                         },
                         "min_ratio": {
                             "type": "number", "minimum": 0, "maximum": 20, "default": 0,
-                            "title": "Narrowest (width ÷ height)",
+                            "title": "Narrowest (width ÷ height)", "x-nw-advanced": true,
                             "description": "The box's width divided by its height: 1 is square, 0.5 tall and narrow (a standing person). Narrower boxes are ignored. 0: no limit."
                         },
                         "max_ratio": {
                             "type": "number", "minimum": 0, "maximum": 20, "default": 20,
-                            "title": "Widest (width ÷ height)",
+                            "title": "Widest (width ÷ height)", "x-nw-advanced": true,
                             "description": "The box's width divided by its height: 2 is wide and flat (a car from the side). Wider boxes are ignored. 20: no limit."
                         }
                     }
                 }
             },
             "min_duration_sec": {"type": "number", "minimum": 0, "maximum": 60, "default": 1,
-                                 "title": "Minimum duration (seconds)",
+                                 "title": "Minimum duration (seconds)", "x-nw-section": "Event timing",
                                  "description": "An object counting for less than this is not reported."},
             "cooldown_sec": {"type": "number", "minimum": 0, "maximum": 600, "default": 10,
-                             "title": "Ends after (seconds)",
+                             "title": "Ends after (seconds)", "x-nw-section": "Event timing",
                              "description": "An object's event ends once it has not counted for this long (it left, stopped or went out of the areas)."},
             "alert_classes": {
                 "type": "array", "uniqueItems": true, "default": alert_defaults,
@@ -216,36 +220,36 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
             },
             "stationary_after_sec": {
                 "type": "number", "minimum": 0, "maximum": 600, "default": 10,
-                "title": "Stationary after (seconds)",
-                "description": "An object that has not moved for this long, such as a parked car, no longer starts or keeps an event; it counts again once it moves. In a watched area with a loitering time a person still keeps the event while there, anything else until that time has passed. 0: never stationary."
+                "title": "Stationary after (seconds)", "x-nw-section": "Event timing",
+                "description": "Something that has not moved for this long, such as a parked car, stops counting until it moves again. A person loitering in a watched area keeps counting. 0: everything always counts."
             },
             "analysis_fps": {"type": "integer", "minimum": 1, "maximum": 10, "default": 2,
-                             "title": "Pictures analysed per second",
+                             "title": "Pictures analysed per second", "x-nw-section": "Speed and hardware",
                              "description": "More catches quick visits and uses more processing. Two is enough for people walking past."},
-            "low_cpu": {"type": "boolean", "default": false, "title": "Keyframes only (low CPU)",
+            "low_cpu": {"type": "boolean", "default": false, "title": "Keyframes only (low CPU)", "x-nw-section": "Speed and hardware",
                         "description": "Looks at about one picture every one or two seconds. Uses far less processing, and can miss quick visits."},
-            "motion_only": {"type": "boolean", "default": false, "title": "Detect when there is motion",
+            "motion_only": {"type": "boolean", "default": false, "title": "Detect when there is motion", "x-nw-section": "Speed and hardware",
                             "description": "Saves processing when the picture is still. Also looks for objects every two seconds to catch slow movement, and keeps looking while following an object or while its event is ending."},
             "device": {
                 "enum": devices, "default": "auto", "x-nw-labels": device_labels,
-                "title": "Run detection on",
+                "title": "Run detection on", "x-nw-section": "Speed and hardware",
                 "description": device_description(runtime)
             },
             "threads": {
                 "type": "integer", "minimum": 0, "maximum": crate::detector::cores(), "default": 0,
-                "title": "Processor threads",
+                "title": "Processor threads", "x-nw-section": "Speed and hardware",
                 "description": "How many processor threads look at one picture while detection runs on the CPU. 0: as the plugin was started, normally one. More can help a larger model; the built-in one gains little."
             },
             "decoder": {
                 "enum": decoder_values, "default": "auto", "x-nw-labels": decoder_labels,
                 "x-nw-widget": "nw:decoder",
-                "title": "Video decoder",
+                "title": "Video decoder", "x-nw-section": "Speed and hardware",
                 "description": "What decodes this camera's video. Automatic and hardware decoders leave more of the processor free; a choice that cannot be used here falls back to the CPU, and the status says so."
             },
             "zones": {
                 "type": "array", "maxItems": 32, "x-nw-widget": "nw:zones",
                 "title": "Watched areas",
-                "description": "Areas to watch or to ignore. An object is where it stands, at the middle of its box's bottom edge. An object standing in an ignored area that applies to its kind is ignored. Objects outside the watched areas are still followed and shown greyed; each watched area's own settings decide what counts.",
+                "description": "Draw where things count, or where to ignore them. An object is where it touches the ground: the middle of its box's bottom edge.",
                 "items": {
                     "type": "object", "required": ["id", "points"],
                     "x-nw-order": ["classes", "size_limits", "frames", "loiter_sec", "min_speed_kmh", "sides_m",
@@ -259,12 +263,12 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                             "type": "array", "uniqueItems": true, "default": [],
                             "items": class_list["items"].clone(),
                             "title": "Applies to",
-                            "description": "Choose which kinds of object to watch or ignore in this area. With none chosen, it applies to every kind."
+                            "description": "None chosen: every kind you detect."
                         },
                         "size_limits": {
                             "type": "array", "uniqueItems": true, "default": [],
                             "x-nw-zone-kinds": include,
-                            "title": "Box sizes",
+                            "title": "Box sizes", "x-nw-advanced": true,
                             "description": "The smallest and largest boxes this area counts for each kind of object. Kinds without their own limits here use the camera's limits.",
                             "items": {
                                 "type": "object", "required": ["id"],
@@ -287,37 +291,37 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                         "frames": {
                             "type": "integer", "minimum": 1, "maximum": 30, "default": 3,
                             "x-nw-zone-kinds": include,
-                            "title": "Pictures in a row",
+                            "title": "Pictures in a row", "x-nw-advanced": true,
                             "description": "An object is in the area once it has stood in it on this many analysed pictures in a row, so a box that jitters over the edge does not count."
                         },
                         "loiter_sec": {
                             "type": "number", "minimum": 0, "maximum": 3600, "default": 0,
                             "x-nw-zone-kinds": include,
                             "title": "Loitering time (seconds)",
-                            "description": "An object must stay in the area this long before it counts. While it stays, a person keeps its event going even standing still. 0: at once."
+                            "description": "Count something only once it has stayed in the area this long. 0: at once."
                         },
                         "min_speed_kmh": {
                             "type": "number", "minimum": 0, "maximum": 300, "default": 0,
                             "x-nw-zone-kinds": include,
-                            "title": "Minimum speed (km/h)",
+                            "title": "Minimum speed (km/h)", "x-nw-advanced": true,
                             "description": "Only an object moving at least this fast counts in the area. Needs a 4-corner area on the ground with its side lengths below. 0: any speed."
                         },
                         "sides_m": {
                             "type": "array", "minItems": 4, "maxItems": 4, "default": [0, 0, 0, 0],
                             "items": {"type": "number", "minimum": 0, "maximum": 10000},
                             "x-nw-zone-kinds": include,
-                            "title": "Side lengths (metres)",
+                            "title": "Side lengths (metres)", "x-nw-advanced": true,
                             "description": "For a 4-corner area drawn on the ground: the real length of each side, in the order the corners were drawn (first to second corner, second to third, and so on). Used to measure speed."
                         },
                         "events": {
                             "type": "boolean", "default": true, "x-nw-zone-kinds": include,
-                            "title": "Events need this area",
-                            "description": "With any area marked so, an object raises an event only after it has been in one of them."
+                            "title": "Only record events from here",
+                            "description": "Something must have been in this area (or another with this on) to become an event."
                         },
                         "alerts": {
                             "type": "boolean", "default": true, "x-nw-zone-kinds": include,
-                            "title": "Alerts need this area",
-                            "description": "With any area marked so, an event is an alert only once an object of an alert kind has been in one of them; until then it is a detection."
+                            "title": "Only alert from here",
+                            "description": "Something must have been in this area (or another with this on) to send an alert."
                         }
                     }
                 }
