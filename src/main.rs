@@ -10,6 +10,7 @@ nw-detect: NeuroWatch object detection plugin
 
 Usage: nw-detect [--listen ADDRESS] [--identity PATH] [--access-codes PATH] [--model PATH] [--classes FILE]
                  [--device DEVICE] [--threads N] [--onnxruntime PATH]
+       nw-detect models add|list|remove …            your own models (see models --help)
        nw-detect access-codes add|limit|remove|list PATH …   (see access-codes --help)
 
   --listen ADDRESS      unix:/path, pipe:\\\\.\\pipe\\NAME, tcp:127.0.0.1:PORT,
@@ -27,6 +28,8 @@ Usage: nw-detect [--listen ADDRESS] [--identity PATH] [--access-codes PATH] [--m
                         or YOLOX-S, more accurate and slower); its classes are
                         read from the same path ending in .json
   --classes FILE        the model's class file, instead of PATH with .json
+  --models DIR          the folder of the models you added, which run beside
+                        that one (default: the one `nw-detect models` uses)
   --device DEVICE       where the model runs for cameras that leave Run detection
                         on at Automatic: {devices} (default: auto = an
                         accelerator when an ONNX Runtime library is found and
@@ -56,12 +59,117 @@ salted PBKDF2 hashes; a running daemon applies changes within 2 s.
   remove PATH NAME      remove a code (its recorders are disconnected)
   list PATH             names and limits (codes cannot be shown)";
 
+const MODELS_USAGE: &str = "\
+nw-detect models: run your own models beside the built-in one. What they detect
+appears under What to detect in each camera's settings; a camera runs only the
+models it chose something of. Restart the plugin after a change.
+
+  add FILE [--name NAME] [--classes FILE]
+        check an ONNX model and copy it in: YOLOX, YOLOv5, v7, v8, v9, v10, v11,
+        v12 or YOLO26, exported with a fixed square input. Its class names are
+        read from --classes, else FILE with .json, else the export itself
+  list          the models added, and whether each loads
+  remove ID     delete one
+
+Every command takes --models DIR for another folder.";
+
+/// `nw-detect models …`.
+fn models_command(mut args: Vec<String>) -> anyhow::Result<()> {
+    let mut option = |name: &str| -> anyhow::Result<Option<String>> {
+        let Some(at) = args.iter().position(|arg| arg == name) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(at + 1 < args.len(), "{name} needs a value");
+        args.remove(at);
+        Ok(Some(args.remove(at)))
+    };
+    let folder = option("--models")?.map_or_else(models_dir, PathBuf::from);
+    let name = option("--name")?;
+    let classes = option("--classes")?.map(PathBuf::from);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["add", file] => {
+            let (id, model) = nw_detect::models::add(
+                &folder,
+                Path::new(file),
+                name.as_deref(),
+                classes.as_deref(),
+            )?;
+            let labels: Vec<&str> = model.classes.iter().take(8).map(|c| &*c.label).collect();
+            println!(
+                "Added \"{id}\": {} model, {1}×{1} input, {2} classes ({3}{4})",
+                model.layout.shown(),
+                model.size,
+                model.classes.len(),
+                labels.join(", "),
+                if model.classes.len() > labels.len() {
+                    ", …"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "Names and starting confidences: {}",
+                folder.join(format!("{id}.json")).display()
+            );
+            println!("{RESTART}");
+        }
+        ["list"] => {
+            let files = nw_detect::models::files(&folder);
+            if files.is_empty() {
+                println!("No models added in {}", folder.display());
+            }
+            for (id, path) in files {
+                let loaded =
+                    nw_detect::classes::ClassList::load(&nw_detect::classes::beside(&path))
+                        .and_then(|list| {
+                            let name = list.name.clone();
+                            let options = EngineOptions {
+                                device: Device::Cpu,
+                                ..Default::default()
+                            };
+                            nw_detect::detector::Model::load_with(
+                                &std::fs::read(&path)?,
+                                name,
+                                list,
+                                &options,
+                            )
+                        });
+                match loaded {
+                    Ok(model) => println!(
+                        "{id}: {}, {} model, {3}×{3} input, {2} classes",
+                        model.name,
+                        model.layout.shown(),
+                        model.classes.len(),
+                        model.size
+                    ),
+                    Err(error) => println!("{id}: cannot be used: {error:#}"),
+                }
+            }
+        }
+        ["remove", id] => {
+            nw_detect::models::remove(&folder, id)?;
+            println!("Removed \"{id}\"");
+            println!("{RESTART}");
+        }
+        [] | ["--help" | "-h" | "help"] => println!("{MODELS_USAGE}"),
+        _ => anyhow::bail!("unknown models command\n\n{MODELS_USAGE}"),
+    }
+    Ok(())
+}
+
+const RESTART: &str =
+    "Restart the plugin to use the change (the Linux package: systemctl --user restart nw-detect)";
+
 fn main() -> anyhow::Result<()> {
     // Before any thread: glibc's malloc settings are process-wide.
     nw_detect::memory::configure();
     use_release_gstreamer();
     if std::env::args().nth(1).as_deref() == Some("access-codes") {
         return access_codes(std::env::args().skip(2).collect());
+    }
+    if std::env::args().nth(1).as_deref() == Some("models") {
+        return models_command(std::env::args().skip(2).collect());
     }
     let mut listen = None;
     let options = Options::default();
@@ -71,6 +179,7 @@ fn main() -> anyhow::Result<()> {
     let mut open = false;
     let mut model = None;
     let mut classes = None;
+    let mut folder = models_dir();
     let mut engine = engine_from_environment()?;
     let mut check_only = false;
     let mut args = std::env::args().skip(1);
@@ -105,6 +214,12 @@ fn main() -> anyhow::Result<()> {
                     args.next()
                         .ok_or_else(|| anyhow::anyhow!("--classes needs a path"))?,
                 ))
+            }
+            "--models" => {
+                folder = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--models needs a folder"))?,
+                )
             }
             "--device" => {
                 engine.device = parse_device(
@@ -167,7 +282,12 @@ fn main() -> anyhow::Result<()> {
     });
     access.watch()?;
     gstreamer::init()?;
-    let loaded = nw_detect::detector::install_with(model.as_deref(), classes.as_deref(), &engine)?;
+    let loaded = nw_detect::detector::install_all(
+        model.as_deref(),
+        classes.as_deref(),
+        Some(&folder),
+        &engine,
+    )?;
     let running = loaded.engine();
     tracing::info!(
         model = %loaded.name,
@@ -272,6 +392,11 @@ fn state_root() -> PathBuf {
 /// This plugin's own folder in [`state_root`] (TensorRT's engines).
 fn state_dir() -> PathBuf {
     state_root().join("nw-detect")
+}
+
+/// The models the user added (`nw-detect models`).
+fn models_dir() -> PathBuf {
+    state_dir().join("models")
 }
 
 /// `--check`: the GStreamer in use and whether it can run the analysis.

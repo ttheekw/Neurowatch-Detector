@@ -404,7 +404,13 @@ fn legacy_classes(value: &serde_json::Value, classes: &ClassList) -> Vec<serde_j
         .collect()
 }
 
-/// Check a configuration document against the loaded model's classes.
+/// Whether a camera may name class `id`. One of an added model that is gone
+/// is kept, not refused: the camera goes on detecting everything else.
+fn known(id: &str, classes: &ClassList) -> bool {
+    classes.find(id).is_some() || crate::models::is_added(id)
+}
+
+/// Check a configuration document against the loaded models' classes.
 pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<DetectSettings, String> {
     let Some(object) = value.as_object() else {
         return Err("Detection settings must be an object".into());
@@ -455,7 +461,7 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
         .map_err(|_| "Invalid detection settings".to_owned())?;
     let mut ids = std::collections::HashSet::new();
     for choice in &settings.classes {
-        if classes.find(&choice.id).is_none() {
+        if !known(&choice.id, classes) {
             return Err(format!("Unknown class {:?}", choice.id));
         }
         if !ids.insert(choice.id.as_str()) {
@@ -486,7 +492,7 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
         }
     }
     for id in &settings.alert_classes {
-        if classes.find(id).is_none() {
+        if !known(id, classes) {
             return Err(format!("Unknown alert class {id:?}"));
         }
     }
@@ -536,12 +542,12 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
                     zone.id
                 ));
             }
-            if let Some(unknown) = zone.classes.iter().find(|id| classes.find(id).is_none()) {
+            if let Some(unknown) = zone.classes.iter().find(|id| !known(id, classes)) {
                 return Err(format!("{}: unknown class {unknown:?}", zone.id));
             }
             let mut ids = std::collections::HashSet::new();
             for limit in &zone.size_limits {
-                if classes.find(&limit.id).is_none() {
+                if !known(&limit.id, classes) {
                     return Err(format!("{}: unknown class {:?}", zone.id, limit.id));
                 }
                 if !ids.insert(&limit.id) {
@@ -588,6 +594,27 @@ mod tests {
             .iter()
             .map(|c| (c.id.as_str(), c.confidence))
             .collect()
+    }
+
+    #[test]
+    fn a_class_of_a_model_that_is_gone_is_kept_and_not_looked_for() {
+        let list = classes();
+        let settings = validate(
+            &json!({"classes": [{"id": "dog"}, {"id": "site__crane"}],
+                    "alert_classes": ["site__crane"],
+                    "zones": [{"id": "z", "kind": "include", "classes": ["site__crane"],
+                               "points": [[0, 0], [1, 0], [1, 1]],
+                               "size_limits": [{"id": "site__crane"}]}]}),
+            &list,
+        )
+        .unwrap();
+        assert_eq!(settings.classes.len(), 2);
+        assert_eq!(
+            settings.zones[0].classes,
+            ["site__crane"],
+            "never 'any kind'"
+        );
+        assert_eq!(settings.thresholds(&list).iter().flatten().count(), 1);
     }
 
     #[test]

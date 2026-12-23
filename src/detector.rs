@@ -1,21 +1,22 @@
-//! Object detection with a YOLOX model (Apache-2.0, trained on COCO) run by
-//! tract, a pure-Rust ONNX runtime: no native libraries to ship. An
+//! Object detection with a YOLOX model (Apache-2.0, trained on COCO), and the
+//! user's own models beside it ([`crate::models`]), run by tract, a pure-Rust ONNX runtime: no native libraries to ship. An
 //! accelerator ONNX Runtime can use runs it instead when one is asked for
 //! and works ([`crate::engine`]); tract stays loaded to take over.
 //!
-//! One model is loaded per process ([`install`], [`shared`]); a camera's
-//! settings may run it elsewhere or on more threads ([`for_camera`]), and
-//! cameras with the same choice share it. A picture goes in as RGB of any size; it is
+//! Each model is loaded once per process ([`install`], [`shared`]); a camera
+//! runs the ones whose classes it chose ([`for_camera`], [`Detectors`]), where
+//! its settings say, and cameras with the same choice share them. A picture goes in as RGB of any size; it is
 //! letterboxed to the model's square input as YOLOX was trained (top-left,
 //! grey 114 padding, BGR, 0–255), and the raw grid output is decoded and
 //! thinned with per-class non-maximum suppression. What the model's classes are comes
 //! from its class file ([`ClassList`]).
 use crate::classes::ClassList;
 use crate::engine::{Device, EngineOptions, EngineStatus, Fallback, OrtRunner};
+use crate::models::Layout;
 use crate::settings::DetectSettings;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tract_onnx::prelude::*;
@@ -75,7 +76,14 @@ impl Slot {
 
     /// Load the accelerator ([`Progress::Loading`] until then). Only one is
     /// loaded at a time.
-    fn load(&self, bytes: &[u8], options: &EngineOptions, plan: &Plan, size: usize) {
+    fn load(
+        &self,
+        bytes: &[u8],
+        options: &EngineOptions,
+        plan: &Plan,
+        size: usize,
+        layout: Layout,
+    ) {
         static LOADING: Mutex<()> = Mutex::new(());
         let _one = locked(&LOADING);
         let options = EngineOptions {
@@ -85,7 +93,7 @@ impl Slot {
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::engine::accelerate(bytes, &options).and_then(|runner| {
                 runner
-                    .map(|runner| check_agrees(plan, size, runner))
+                    .map(|runner| check_agrees(plan, size, layout, runner))
                     .transpose()
             })
         }))
@@ -153,13 +161,207 @@ pub struct Model {
     slot: Arc<Slot>,
     /// The square input's side, in pixels.
     pub size: usize,
+    pub layout: Layout,
     /// Where it came from, for the logs and `--check`.
     pub name: String,
     /// What its output columns mean.
     pub classes: Arc<ClassList>,
 }
 
-/// The process's model and what cameras made of it.
+/// The models one camera runs, as one: the built-in one and the added ones it
+/// chose classes of.
+pub struct Detectors {
+    /// Each with the index of its first class in `classes`.
+    parts: Vec<(usize, Arc<Model>)>,
+    /// Every class the plugin offers, the unused models' included.
+    pub classes: Arc<ClassList>,
+    /// Why some chosen classes are not looked for.
+    pub note: Option<String>,
+}
+
+impl Detectors {
+    /// The objects of the classes with a threshold, by every model that knows
+    /// one of them ([`Model::detect_classes`]).
+    pub fn detect_classes(
+        &self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        thresholds: &[Option<f32>],
+    ) -> anyhow::Result<Vec<Detection>> {
+        let mut found = Vec::new();
+        for (first, model) in &self.parts {
+            let own = thresholds
+                .get(*first..first + model.classes.len())
+                .unwrap_or_default();
+            for mut detection in model.detect_classes(rgb, width, height, own)? {
+                detection.class += first;
+                if let Some(class) = self.classes.get(detection.class) {
+                    detection.id = Arc::clone(&class.id);
+                    detection.label = Arc::clone(&class.label);
+                }
+                found.push(detection);
+            }
+        }
+        Ok(found)
+    }
+
+    /// What runs the models now: the first with something to say about its
+    /// accelerator, else the first.
+    pub fn engine(&self) -> EngineStatus {
+        let mut engines = self.parts.iter().map(|(_, model)| model.engine());
+        let first = engines.next().unwrap_or(EngineStatus {
+            device: Device::Cpu,
+            starting: None,
+            fallback: None,
+        });
+        let quiet = |engine: &EngineStatus| engine.starting.is_none() && engine.fallback.is_none();
+        if !quiet(&first) {
+            return first;
+        }
+        engines.find(|engine| !quiet(engine)).unwrap_or(first)
+    }
+
+    /// The widest input of its models: the picture they need.
+    pub fn width(&self) -> usize {
+        self.parts
+            .iter()
+            .map(|(_, model)| model.size)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// A model in the user's folder, or why it does not run. Its classes stay
+/// on offer either way, so cameras keep their settings for them.
+struct Added {
+    name: String,
+    /// The index of its first class in the joined list.
+    first: usize,
+    count: usize,
+    process: Result<Process, String>,
+}
+
+/// Every model of the plugin.
+struct Catalogue {
+    base: Process,
+    added: Vec<Added>,
+    classes: Arc<ClassList>,
+}
+
+impl Catalogue {
+    fn new(base: Process, folder: Option<&Path>, options: &EngineOptions) -> Self {
+        let mut lists: Vec<(String, ClassList)> = Vec::new();
+        let mut added = Vec::new();
+        let mut first = base.model.classes.len();
+        for (id, path) in folder.map(crate::models::files).unwrap_or_default() {
+            let list = match ClassList::load(&crate::classes::beside(&path)) {
+                Ok(list) => list,
+                Err(error) => {
+                    tracing::error!(model = %id, error = %format!("{error:#}"), "Model not loaded");
+                    continue;
+                }
+            };
+            if first + list.len() > crate::models::MAX_CLASSES {
+                tracing::error!(model = %id, "Model not loaded: the models have more than {} classes together", crate::models::MAX_CLASSES);
+                continue;
+            }
+            // A model that upsets its loader must not take the others down.
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let bytes = std::fs::read(&path)?;
+                let model = Model::load_with(&bytes, list.name.clone(), list.clone(), options)?;
+                anyhow::Ok(Process::new(
+                    Arc::new(model),
+                    Cow::Owned(bytes),
+                    options.clone(),
+                ))
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the file cannot be read as a model")))
+            .map_err(|error| format!("{error:#}"));
+            match &loaded {
+                Ok(process) => tracing::info!(model = %id, classes = list.len(),
+                    input = process.model.size, layout = process.model.layout.shown(), "Added model loaded"),
+                Err(error) => tracing::error!(model = %id, %error, "Model not loaded"),
+            }
+            added.push(Added {
+                name: list.name.clone(),
+                first,
+                count: list.len(),
+                process: loaded,
+            });
+            first += list.len();
+            lists.push((id, list));
+        }
+        let joined: Vec<(&str, &ClassList)> =
+            lists.iter().map(|(id, list)| (&**id, list)).collect();
+        let classes = if joined.is_empty() {
+            Arc::clone(&base.model.classes)
+        } else {
+            Arc::new(base.model.classes.joined(&joined))
+        };
+        Self {
+            base,
+            added,
+            classes,
+        }
+    }
+
+    /// The models `settings` chose classes of.
+    fn for_camera(
+        &'static self,
+        settings: &DetectSettings,
+        again: bool,
+    ) -> anyhow::Result<Detectors> {
+        let run = |process: &'static Process| {
+            process.model_for(settings.device, usize::from(settings.threads), again)
+        };
+        let chosen: Vec<usize> = settings
+            .classes
+            .iter()
+            .filter_map(|choice| self.classes.index_of(&choice.id))
+            .collect();
+        let uses = |first: usize, count: usize| {
+            chosen
+                .iter()
+                .any(|index| (first..first + count).contains(index))
+        };
+        let mut parts = Vec::new();
+        let mut notes = Vec::new();
+        let base = self.base.model.classes.len();
+        if uses(0, base) {
+            parts.push((0, run(&self.base)?));
+        }
+        for added in self.added.iter().filter(|a| uses(a.first, a.count)) {
+            match &added.process {
+                Ok(process) => parts.push((added.first, run(process)?)),
+                Err(why) => notes.push(format!("The model {} does not run: {why}", added.name)),
+            }
+        }
+        let gone: Vec<&str> = settings
+            .classes
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .filter(|id| self.classes.index_of(id).is_none())
+            .collect();
+        if !gone.is_empty() {
+            notes.push(format!(
+                "Not looked for, their model is gone: {}",
+                gone.join(", ")
+            ));
+        }
+        if parts.is_empty() {
+            // Nothing (left) to look for: its device is still shown.
+            parts.push((0, run(&self.base)?));
+        }
+        Ok(Detectors {
+            parts,
+            classes: Arc::clone(&self.classes),
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
+        })
+    }
+}
+
+/// One model and what cameras made of it.
 struct Process {
     /// As the program was started: what a camera set to Automatic uses.
     model: Arc<Model>,
@@ -170,7 +372,7 @@ struct Process {
     slots: Mutex<HashMap<Device, Weak<Slot>>>,
 }
 
-static SHARED: OnceLock<Process> = OnceLock::new();
+static SHARED: OnceLock<Catalogue> = OnceLock::new();
 
 /// Load the model once for the whole process: the built-in one, or a YOLOX
 /// ONNX export at `path` with its class file (`classes`, else `path` with
@@ -188,22 +390,35 @@ pub fn install_with(
     classes: Option<&std::path::Path>,
     options: &EngineOptions,
 ) -> anyhow::Result<Arc<Model>> {
-    process(path, classes, options).map(|process| Arc::clone(&process.model))
+    install_all(path, classes, None, options)
 }
 
-fn process(
-    path: Option<&std::path::Path>,
-    classes: Option<&std::path::Path>,
+/// [`install_with`], and the models the user added to `folder` beside it. One
+/// of those that cannot load is left out, with its reason in the log and in
+/// the status of the cameras that chose it.
+pub fn install_all(
+    path: Option<&Path>,
+    classes: Option<&Path>,
+    folder: Option<&Path>,
     options: &EngineOptions,
-) -> anyhow::Result<&'static Process> {
-    if let Some(process) = SHARED.get() {
-        return Ok(process);
+) -> anyhow::Result<Arc<Model>> {
+    catalogue(path, classes, folder, options).map(|all| Arc::clone(&all.base.model))
+}
+
+fn catalogue(
+    path: Option<&Path>,
+    classes: Option<&Path>,
+    folder: Option<&Path>,
+    options: &EngineOptions,
+) -> anyhow::Result<&'static Catalogue> {
+    if let Some(all) = SHARED.get() {
+        return Ok(all);
     }
     // One load at a time: threads that arrive together share the first's.
     static LOADING: Mutex<()> = Mutex::new(());
     let _loading = locked(&LOADING);
-    if let Some(process) = SHARED.get() {
-        return Ok(process);
+    if let Some(all) = SHARED.get() {
+        return Ok(all);
     }
     let (bytes, name, list) = match path {
         Some(path) => {
@@ -230,7 +445,9 @@ fn process(
         }
     };
     let model = Arc::new(Model::load_with(&bytes, name, list, options)?);
-    Ok(SHARED.get_or_init(|| Process::new(model, bytes, options.clone())))
+    let base = Process::new(model, bytes, options.clone());
+    let all = Catalogue::new(base, folder, options);
+    Ok(SHARED.get_or_init(|| all))
 }
 
 impl Process {
@@ -278,6 +495,7 @@ impl Process {
             plan,
             slot: self.slot(device, again),
             size: self.model.size,
+            layout: self.model.layout,
             name: self.model.name.clone(),
             classes: Arc::clone(&self.model.classes),
         }))
@@ -327,7 +545,13 @@ impl Process {
                 .name("detect-engine".into())
                 .spawn(move || {
                     let model = &self.model;
-                    loading.load(&self.bytes, &self.options, &model.plan, model.size);
+                    loading.load(
+                        &self.bytes,
+                        &self.options,
+                        &model.plan,
+                        model.size,
+                        model.layout,
+                    );
                 });
             if let Err(error) = started {
                 *slot.progress() = Progress::Cpu(Some(failed(device, error)));
@@ -355,22 +579,32 @@ pub fn shared() -> anyhow::Result<Arc<Model>> {
     install(None, None)
 }
 
-/// The model as a camera's settings ask for it (`device`, `threads`), without
-/// waiting for its accelerator. `again`: the settings were saved, so an
-/// accelerator that failed before is tried again.
-pub fn for_camera(settings: &DetectSettings, again: bool) -> anyhow::Result<Arc<Model>> {
-    process(None, None, &EngineOptions::default())?.model_for(
-        settings.device,
-        usize::from(settings.threads),
-        again,
-    )
+fn started() -> anyhow::Result<&'static Catalogue> {
+    catalogue(None, None, None, &EngineOptions::default())
+}
+
+/// The models a camera's settings ask for (`classes`), where they ask
+/// (`device`, `threads`), without waiting for an accelerator. `again`: the
+/// settings were saved, so one that failed before is tried again.
+pub fn for_camera(settings: &DetectSettings, again: bool) -> anyhow::Result<Arc<Detectors>> {
+    started()?.for_camera(settings, again).map(Arc::new)
+}
+
+/// The process's own model alone, for a camera that has not loaded its choice.
+pub fn as_started() -> anyhow::Result<Arc<Detectors>> {
+    let all = started()?;
+    Ok(Arc::new(Detectors {
+        parts: vec![(0, Arc::clone(&all.base.model))],
+        classes: Arc::clone(&all.classes),
+        note: None,
+    }))
 }
 
 /// The device the program was started with, and whether an ONNX Runtime
 /// library is there: what the settings form says about them.
 pub fn started_with() -> (Device, bool) {
-    process(None, None, &EngineOptions::default()).map_or((Device::Auto, false), |process| {
-        let options = &process.options;
+    started().map_or((Device::Auto, false), |all| {
+        let options = &all.base.options;
         (
             options.device,
             crate::engine::runtime_present(options.onnxruntime.as_deref()),
@@ -378,11 +612,11 @@ pub fn started_with() -> (Device, bool) {
     })
 }
 
-/// The process's classes (empty if the model cannot load).
+/// Every model's classes (empty if the process's own cannot load).
 pub fn shared_classes() -> Arc<ClassList> {
-    shared().map_or_else(
+    started().map_or_else(
         |_| Arc::new(ClassList::default()),
-        |model| Arc::clone(&model.classes),
+        |all| Arc::clone(&all.classes),
     )
 }
 
@@ -432,31 +666,24 @@ impl Model {
         let size = match shape.as_deref() {
             Some([1, 3, h, w]) if h == w && *h % 32 == 0 => *h,
             other => anyhow::bail!(
-                "{name}: expected a YOLOX model with a fixed square input [1, 3, N, N], found {other:?}"
+                "{name}: expected a detection model with a fixed square input [1, 3, N, N], N a multiple of 32, found {other:?} (export it with a fixed size, not a dynamic one)"
             ),
         };
-        // Output columns: x, y, w, h, objectness, then one score per class.
-        let columns = model
+        let layout = model
             .output_fact(0)?
             .shape
             .as_concrete()
-            .filter(|shape| shape.len() == 3)
-            .map(|shape| shape[2]);
-        if let Some(columns) = columns {
-            anyhow::ensure!(
-                columns >= 5 && columns - 5 == classes.len(),
-                "{name}: the model has {} classes but its class file lists {}",
-                columns.saturating_sub(5),
-                classes.len()
-            );
-        }
+            .ok_or_else(|| "its output has no fixed size (export it without dynamic sizes or built-in suppression)".to_owned())
+            .and_then(|shape| Layout::of(shape, anchors(size), classes.len()))
+            .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
         let plan = runnable(model, options.threads)?;
         let slot = Slot::new(options.device, Progress::Loading);
-        slot.load(bytes, options, &plan, size);
+        slot.load(bytes, options, &plan, size, layout);
         Ok(Self {
             plan,
             slot: Arc::new(slot),
             size,
+            layout,
             name,
             classes: Arc::new(classes),
         })
@@ -540,7 +767,10 @@ impl Model {
             "picture of {width}×{height} has {} bytes",
             rgb.len()
         );
-        let (input, ratio) = letterbox(rgb, width, height, self.size);
+        let (mut input, ratio) = letterbox(rgb, width, height, self.size);
+        if self.layout != Layout::Yolox {
+            as_rgb_fractions(&mut input);
+        }
         self.infer(input, &|shape, data| {
             self.decode(shape, data, ratio, (width, height), thresholds, lowest)
         })
@@ -557,51 +787,43 @@ impl Model {
         thresholds: &[Option<f32>],
         lowest: f32,
     ) -> anyhow::Result<Vec<Detection>> {
-        let rows = shape.get(1).copied().unwrap_or(0);
-        let columns = shape.get(2).copied().unwrap_or(0);
-        anyhow::ensure!(
-            shape.len() == 3
-                && columns == 5 + self.classes.len()
-                && rows == anchors(self.size)
-                && data.len() >= rows * columns,
-            "unexpected output shape {shape:?} for {} classes",
-            self.classes.len()
-        );
+        let unexpected = || {
+            anyhow::anyhow!(
+                "unexpected output shape {shape:?} for {} classes",
+                self.classes.len()
+            )
+        };
+        let layout = Layout::of(shape, anchors(self.size), self.classes.len())
+            .ok()
+            .filter(|layout| *layout == self.layout)
+            .ok_or_else(unexpected)?;
+        let (rows, columns) = (shape[1], shape[2]);
+        anyhow::ensure!(data.len() >= rows * columns, unexpected());
         let mut candidates = Vec::new();
-        for (row, (grid_x, grid_y, stride)) in grid(self.size).enumerate() {
-            let values = &data[row * columns..(row + 1) * columns];
-            let objectness = values[4];
-            if objectness < lowest {
-                continue;
-            }
-            let mut best: Option<(usize, f32)> = None;
-            for (index, class_score) in values[5..].iter().enumerate() {
-                let score = objectness * class_score;
-                let wanted = thresholds
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|threshold| score >= threshold);
-                if wanted && best.is_none_or(|(_, top)| score > top) {
-                    best = Some((index, score));
-                }
-            }
+        // One box, its corners in the model's input, if its best class is wanted.
+        let mut offer = |scores: &mut dyn Iterator<Item = f32>, corners: [f32; 4]| {
+            let best = scores
+                .enumerate()
+                .filter(|(index, score)| {
+                    thresholds
+                        .get(*index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|threshold| *score >= threshold)
+                })
+                .reduce(|top, next| if next.1 > top.1 { next } else { top });
             let Some((class, score)) = best else {
-                continue;
+                return;
             };
             let Some(info) = self.classes.get(class) else {
-                continue;
+                return;
             };
-            let stride = stride as f32;
-            let cx = (values[0] + grid_x as f32) * stride / ratio;
-            let cy = (values[1] + grid_y as f32) * stride / ratio;
-            let w = values[2].exp() * stride / ratio;
-            let h = values[3].exp() * stride / ratio;
+            let [x0, y0, x1, y1] = corners.map(|value| value / ratio);
             let rect = clamp_rect(
-                (cx - w / 2.0) / width as f32,
-                (cy - h / 2.0) / height as f32,
-                w / width as f32,
-                h / height as f32,
+                x0 / width as f32,
+                y0 / height as f32,
+                (x1 - x0) / width as f32,
+                (y1 - y0) / height as f32,
             );
             if rect[2] > 0.0 && rect[3] > 0.0 {
                 candidates.push(Detection {
@@ -612,9 +834,73 @@ impl Model {
                     rect,
                 });
             }
+        };
+        let around = |cx: f32, cy: f32, w: f32, h: f32| {
+            [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0]
+        };
+        let lines = data[..rows * columns].chunks_exact(columns);
+        match layout {
+            Layout::Yolox => {
+                for (v, (grid_x, grid_y, stride)) in lines.zip(grid(self.size)) {
+                    if v[4] >= lowest {
+                        let stride = stride as f32;
+                        offer(
+                            &mut v[5..].iter().map(|score| v[4] * score),
+                            around(
+                                (v[0] + grid_x as f32) * stride,
+                                (v[1] + grid_y as f32) * stride,
+                                v[2].exp() * stride,
+                                v[3].exp() * stride,
+                            ),
+                        );
+                    }
+                }
+            }
+            Layout::Anchors => {
+                for v in lines.filter(|v| v[4] >= lowest) {
+                    offer(
+                        &mut v[5..].iter().map(|score| v[4] * score),
+                        around(v[0], v[1], v[2], v[3]),
+                    );
+                }
+            }
+            Layout::Columns => {
+                let at = |row: usize, column: usize| data[row * columns + column];
+                for column in 0..columns {
+                    offer(
+                        &mut (4..rows).map(|row| at(row, column)),
+                        around(at(0, column), at(1, column), at(2, column), at(3, column)),
+                    );
+                }
+            }
+            Layout::Final => {
+                for v in lines.filter(|v| v[4] >= lowest && v[5] >= 0.0) {
+                    let class = v[5].round() as usize;
+                    let mut scores =
+                        (0..self.classes.len())
+                            .map(|index| if index == class { v[4] } else { 0.0 });
+                    offer(&mut scores, [v[0], v[1], v[2], v[3]]);
+                }
+            }
         }
         Ok(suppress(candidates))
     }
+}
+
+/// What an ONNX file's metadata says under `key` (YOLO exports: `names`).
+pub(crate) fn exported(bytes: &[u8], key: &str) -> anyhow::Result<Option<String>> {
+    let model = tract_onnx::onnx().model_for_read(&mut std::io::Cursor::new(bytes))?;
+    Ok(model
+        .properties
+        .get(&format!("onnx.metadata_props.{key}"))
+        .and_then(|value| {
+            value
+                .try_as_plain_ram()
+                .ok()?
+                .to_scalar::<String>()
+                .ok()
+                .cloned()
+        }))
 }
 
 fn optimized(bytes: &[u8]) -> anyhow::Result<TypedModel> {
@@ -654,10 +940,26 @@ fn run_tract<R>(
 /// The accelerator, if its answers on a test picture are tract's (this also
 /// runs it once, so a device that fails on its first picture fails here, and
 /// the first camera's picture is not the slow one).
-fn check_agrees(plan: &Plan, size: usize, runner: OrtRunner) -> Result<OrtRunner, Fallback> {
+fn check_agrees(
+    plan: &Plan,
+    size: usize,
+    layout: Layout,
+    runner: OrtRunner,
+) -> Result<OrtRunner, Fallback> {
     let device = runner.device();
-    let (input, _) = letterbox(&test_picture(64, 48), 64, 48, size);
-    let copy = |shape: &[usize], data: &[f32]| Ok((shape.to_vec(), data.to_vec()));
+    let (mut input, _) = letterbox(&test_picture(64, 48), 64, 48, size);
+    if layout != Layout::Yolox {
+        as_rgb_fractions(&mut input);
+    }
+    let copy = |shape: &[usize], data: &[f32]| {
+        let data = match layout {
+            // Its boxes come ordered by score, and scores next to nothing
+            // change places: the scores themselves must agree.
+            Layout::Final => data.iter().skip(4).step_by(6).copied().collect(),
+            _ => data.to_vec(),
+        };
+        Ok((shape.to_vec(), data))
+    };
     let reference = run_tract(plan, size, input.clone(), &copy)
         .map_err(|e| failed(device, format!("{e:#}")))?;
     let answer = runner
@@ -774,6 +1076,14 @@ fn letterbox(rgb: &[u8], width: usize, height: usize, size: usize) -> (Vec<f32>,
         }
     }
     (input, ratio)
+}
+
+/// YOLOX's input (planar BGR, 0–255) as every other model takes it: RGB, 0–1.
+fn as_rgb_fractions(input: &mut [f32]) {
+    let plane = input.len() / 3;
+    let (blue, rest) = input.split_at_mut(plane);
+    blue.swap_with_slice(&mut rest[plane..]);
+    input.iter_mut().for_each(|value| *value /= 255.0);
 }
 
 fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
@@ -934,6 +1244,182 @@ pub(crate) mod tests {
             vec![0.1, 0.6],
             "outside the watched area: still followed"
         );
+    }
+
+    /// A model of `layout` and two classes, for decoding made-up outputs of a
+    /// 64 × 64 input (84 cells).
+    fn of_layout(layout: Layout) -> Model {
+        let classes =
+            r#"{"name": "T", "classes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}"#;
+        let plan = Arc::clone(&shared().unwrap().plan);
+        Model {
+            plan,
+            slot: Arc::new(Slot::new(Device::Cpu, Progress::Cpu(None))),
+            size: 64,
+            layout,
+            name: "T".into(),
+            classes: Arc::new(ClassList::parse(classes).unwrap()),
+        }
+    }
+
+    #[test]
+    fn every_layout_gives_the_same_object() {
+        // On the 64-pixel input: centre (20, 12), 8 wide and 16 high, a "b"
+        // at 0.8. The picture is 128 × 64, so the input is half its size.
+        let cells = anchors(64);
+        let mut yolox = vec![0.0; cells * 7];
+        // Cell (2, 1) of stride 8: (0.5 + 2) × 8 = 20, (0.5 + 1) × 8 = 12.
+        yolox[10 * 7..11 * 7].copy_from_slice(&[0.5, 0.5, 0.0, 2f32.ln(), 1.0, 0.1, 0.8]);
+        let mut old = vec![0.0; 3 * cells * 7];
+        old[50 * 7..51 * 7].copy_from_slice(&[20.0, 12.0, 8.0, 16.0, 1.0, 0.1, 0.8]);
+        let mut columns = vec![0.0; 6 * cells];
+        for (row, value) in [20.0, 12.0, 8.0, 16.0, 0.1, 0.8].into_iter().enumerate() {
+            columns[row * cells + 50] = value;
+        }
+        let mut last = vec![0.0; 30 * 6];
+        last[..6].copy_from_slice(&[16.0, 4.0, 24.0, 20.0, 0.8, 1.0]);
+        for (layout, shape, data) in [
+            (Layout::Yolox, [1, cells, 7], yolox),
+            (Layout::Anchors, [1, 3 * cells, 7], old),
+            (Layout::Columns, [1, 6, cells], columns),
+            (Layout::Final, [1, 30, 6], last),
+        ] {
+            let model = of_layout(layout);
+            let decode = |thresholds: [Option<f32>; 2]| {
+                model
+                    .decode(&shape, &data, 0.5, (128, 64), &thresholds, 0.5)
+                    .unwrap()
+            };
+            let found = decode([Some(0.5); 2]);
+            assert_eq!(found.len(), 1, "{layout:?}");
+            assert_eq!((&*found[0].id, found[0].class), ("b", 1), "{layout:?}");
+            assert!((found[0].score - 0.8).abs() < 1e-5);
+            for (value, expected) in found[0].rect.iter().zip([0.25, 0.125, 0.125, 0.5]) {
+                assert!(
+                    (value - expected).abs() < 1e-5,
+                    "{layout:?} {:?}",
+                    found[0].rect
+                );
+            }
+            assert!(
+                decode([Some(0.5), None]).is_empty(),
+                "{layout:?}: not chosen"
+            );
+            assert!(decode([None, Some(0.9)]).is_empty(), "{layout:?}: not sure");
+            let other = [1, 7, 7];
+            assert!(model
+                .decode(&other, &data, 0.5, (128, 64), &[Some(0.5); 2], 0.5)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn other_models_take_rgb_from_0_to_1() {
+        let mut input = vec![255.0, 0.0, 51.0, 51.0, 102.0, 0.0];
+        as_rgb_fractions(&mut input);
+        assert_eq!(input, [0.4, 0.0, 0.2, 0.2, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_camera_runs_the_models_it_chose_classes_of() {
+        let folder = std::env::temp_dir().join(format!("nw-detect-several-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let class_file = crate::classes::BUILT_IN.replace("YOLOX-Nano", "Site");
+        std::fs::write(folder.join("site.onnx"), BUILT_IN).unwrap();
+        std::fs::write(folder.join("site.json"), &class_file).unwrap();
+        std::fs::write(folder.join("broken.onnx"), b"not a model").unwrap();
+        std::fs::write(
+            folder.join("broken.json"),
+            r#"{"name": "Broken", "classes": [{"id": "forklift", "label": "Forklift"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(folder.join("nameless.onnx"), BUILT_IN).unwrap();
+        let options = tract_only();
+        let model = Model::load_with(
+            BUILT_IN,
+            "m".into(),
+            ClassList::built_in().unwrap(),
+            &options,
+        )
+        .unwrap();
+        let base = Process::new(Arc::new(model), Cow::Borrowed(BUILT_IN), options.clone());
+        let all: &'static Catalogue =
+            Box::leak(Box::new(Catalogue::new(base, Some(&folder), &options)));
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        // Every class on offer, the broken model's too: settings stay whole.
+        assert_eq!(all.classes.len(), 80 + 1 + 80);
+        assert_eq!(all.classes.index_of("person"), Some(0), "as it always was");
+        let label = |id: &str| all.classes.find(id).map(|class| class.label.to_string());
+        assert_eq!(label("person").as_deref(), Some("Person"));
+        assert_eq!(label("site__person").as_deref(), Some("Person (Site)"));
+        assert_eq!(label("broken__forklift").as_deref(), Some("Forklift"));
+
+        let camera = |ids: &[&str]| {
+            let classes: Vec<_> = ids
+                .iter()
+                .map(|id| serde_json::json!({"id": id, "confidence": 10}))
+                .collect();
+            let settings = crate::settings::validate(
+                &serde_json::json!({"classes": classes, "device": "cpu"}),
+                &all.classes,
+            )
+            .unwrap();
+            let models = all.for_camera(&settings, false).unwrap();
+            (settings, models)
+        };
+        let firsts = |models: &Detectors| models.parts.iter().map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(firsts(&camera(&["person", "car"]).1), [0]);
+        assert_eq!(
+            firsts(&camera(&["site__car"]).1),
+            [81],
+            "not the built-in one"
+        );
+        assert_eq!(firsts(&camera(&["dog", "site__car"]).1), [0, 81]);
+
+        let (_, models) = camera(&["dog", "broken__forklift", "gone__crane"]);
+        assert_eq!(firsts(&models), [0], "the rest goes on");
+        let note = models.note.unwrap();
+        assert!(
+            note.contains("Broken does not run") && note.contains("gone__crane"),
+            "{note}"
+        );
+
+        // "default": true in its class file starts it on no camera.
+        let untouched = crate::settings::validate(&serde_json::json!({}), &all.classes).unwrap();
+        assert!(untouched
+            .classes
+            .iter()
+            .all(|choice| !crate::models::is_added(&choice.id)));
+
+        // Both models look at the picture, each for its own classes.
+        let (_, models) = camera(&["person", "site__person"]);
+        let mut thresholds = vec![None; all.classes.len()];
+        let (width, height) = (416, 234);
+        let picture = test_picture(width, height);
+        let lowest = vec![Some(0.001); 80];
+        let alone = all
+            .base
+            .model
+            .detect_classes(&picture, width, height, &lowest)
+            .unwrap();
+        assert!(!alone.is_empty(), "something to compare");
+        for (first, prefix) in [(0, ""), (81, "site__")] {
+            thresholds.fill(None);
+            thresholds[first..first + 80].fill(Some(0.001));
+            let found = models
+                .detect_classes(&picture, width, height, &thresholds)
+                .unwrap();
+            let named = |d: &Detection| (d.class, d.id.to_string(), d.rect);
+            assert_eq!(
+                found.iter().map(named).collect::<Vec<_>>(),
+                alone
+                    .iter()
+                    .map(|d| (first + d.class, format!("{prefix}{}", d.id), d.rect))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -1170,8 +1656,8 @@ pub(crate) mod tests {
         }
         let (width, height, rgb) = &pictures[0];
         let on_tract = model.detect(rgb, *width, *height, 0.01).unwrap();
-        let runner =
-            check_agrees(&model.plan, model.size, runner).expect("ONNX Runtime agrees with tract");
+        let runner = check_agrees(&model.plan, model.size, model.layout, runner)
+            .expect("ONNX Runtime agrees with tract");
         accelerated(&model, runner);
         assert_eq!(model.engine().device, Device::Cpu);
         assert!(model.runtime_library().is_some(), "ONNX Runtime ran it");

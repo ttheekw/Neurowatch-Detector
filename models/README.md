@@ -42,5 +42,25 @@ for more accuracy at more processing:
 | `yolox_tiny.onnx` (416×416) | `427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7` | about 130 ms, against about 40 ms for Nano |
 | `yolox_s.onnx` (640×640) | (not checked here) | |
 
-Do not use Ultralytics YOLOv5/v8/v11 weights here: they are AGPL-3.0, which
-NeuroWatch's Apache-2.0 distribution cannot include.
+Never add Ultralytics YOLOv5/v8/v11 weights to this repository or its packages:
+they are AGPL-3.0, which NeuroWatch's Apache-2.0 distribution cannot include.
+What users add on their own computers is under the licence they have for it.
+
+## Models users add
+
+`nw-detect models add FILE` copies a model into
+`<state>/neurowatch/plugins/nw-detect/models` (`src/models.rs`) as `<id>.onnx` and `<id>.json`. They run beside the model
+above, and only for cameras that chose one of their classes. In settings and
+events a class of an added model is `<id>__<class id>`, so removing or adding
+models never changes what another class means. `default` in an added model's
+class file is ignored: no camera changes until someone chooses.
+
+The input must be `[1, 3, N, N]`, N a fixed multiple of 32. The output says which
+kind of model it is, with `cells` = (N/8)² + (N/16)² + (N/32)²:
+
+| Output | Models | Input |
+|---|---|---|
+| `[1, cells, 5 + classes]` | YOLOX | BGR, 0–255 |
+| `[1, 3 × cells, 5 + classes]` | YOLOv5, YOLOv7 | RGB, 0–1 |
+| `[1, 4 + classes, cells]` | YOLOv8, v9, v11, v12 | RGB, 0–1 |
+| `[1, boxes, 6]` | YOLOv10, YOLO26 and exports with suppression built in | RGB, 0–1 |

@@ -4,7 +4,7 @@
 //! reports the classes its settings choose.
 use crate::activity::{Action, Activity};
 use crate::decoding::{self, RunningFailures};
-use crate::detector::{self, Model};
+use crate::detector::{self, Detectors};
 use crate::drawing;
 use crate::engine::{self, InferenceTimes};
 use crate::manifest::{OBJECTS, ZONES};
@@ -43,8 +43,14 @@ fn drawing_ttl_ms(fps: u8) -> u32 {
     1000 / u32::from(fps.max(1)) + 1000
 }
 /// Pictures are scaled to this width (height keeps the shape) before the
-/// model letterboxes them: the built-in model's input side.
+/// model letterboxes them: the built-in model's input side. A camera with a
+/// larger model gets them as wide as that takes ([`analysis_width`]).
 pub const ANALYSIS_WIDTH: usize = 416;
+const MAX_ANALYSIS_WIDTH: usize = 1280;
+
+fn analysis_width(models: &Detectors) -> usize {
+    models.width().clamp(ANALYSIS_WIDTH, MAX_ANALYSIS_WIDTH)
+}
 /// A decoder that failed is rebuilt after this pause, from a keyframe.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// A hardware decoder with no picture to show for itself after this long has
@@ -125,7 +131,7 @@ impl Worker {
     ) -> std::io::Result<Self> {
         // The process's model, there from the start; the camera's own choice
         // of device and threads is made on its thread, where it may take a moment.
-        let model = detector::shared().map_err(std::io::Error::other)?;
+        let model = detector::as_started().map_err(std::io::Error::other)?;
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let lost = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -193,8 +199,6 @@ struct Decoder {
     identities: std::sync::Mutex<BTreeMap<u64, PictureIdentity>>,
 }
 
-/// The size the GPU scales to: this wide, the stream's own shape.
-const TARGET: (u32, Option<u32>) = (ANALYSIS_WIDTH as u32, None);
 /// How far behind schedule a picture's timestamp means a new timeline.
 const TIMELINE_JUMP_NS: u64 = 2_000_000_000;
 
@@ -298,6 +302,7 @@ impl Decoder {
         format: &StreamFormat,
         element: &str,
         fps: u8,
+        width: usize,
         gpu: Option<GpuScale>,
     ) -> anyhow::Result<Self> {
         let (caps, parser) = match format.codec {
@@ -311,7 +316,7 @@ impl Decoder {
                caps=\"{caps},stream-format=byte-stream,alignment=au\" \
              ! {parser} ! {element} name=decode {gpu}\
              ! videoscale ! videoconvert \
-             ! video/x-raw,format=RGB,width={ANALYSIS_WIDTH},pixel-aspect-ratio=1/1 \
+             ! video/x-raw,format=RGB,width={width},pixel-aspect-ratio=1/1 \
              ! appsink name=sink max-buffers=1 drop=true sync=false emit-signals=false"
         );
         let decoder = Self::build(&description, fps)?;
@@ -321,13 +326,13 @@ impl Decoder {
         Ok(decoder)
     }
 
-    fn raw(layout: RawLayout, fps: u8) -> anyhow::Result<Self> {
+    fn raw(layout: RawLayout, fps: u8, target: usize) -> anyhow::Result<Self> {
         let name = match layout.format {
             RawFormat::Rgb24 => "RGB",
             RawFormat::Nv12 => "NV12",
             RawFormat::Gray8 => "GRAY8",
         };
-        Self::build(&format!("appsrc name=src is-live=true format=time caps=\"video/x-raw,format={name},width={},height={},framerate={fps}/1,pixel-aspect-ratio=1/1\" ! videoscale ! videoconvert ! video/x-raw,format=RGB,width={ANALYSIS_WIDTH},pixel-aspect-ratio=1/1 ! appsink name=sink max-buffers=1 drop=true sync=false emit-signals=false", layout.width, layout.height), fps)
+        Self::build(&format!("appsrc name=src is-live=true format=time caps=\"video/x-raw,format={name},width={},height={},framerate={fps}/1,pixel-aspect-ratio=1/1\" ! videoscale ! videoconvert ! video/x-raw,format=RGB,width={target},pixel-aspect-ratio=1/1 ! appsink name=sink max-buffers=1 drop=true sync=false emit-signals=false", layout.width, layout.height), fps)
     }
 
     fn build(description: &str, fps: u8) -> anyhow::Result<Self> {
@@ -575,7 +580,7 @@ struct Run {
     waiting_keyframe: bool,
     retry_at: Option<Instant>,
     moving: bool,
-    model: Arc<Model>,
+    model: Arc<Detectors>,
     /// The objects followed over pictures, and the rules on them.
     objects: Objects,
     motion: Motion,
@@ -602,7 +607,7 @@ impl Run {
     fn new(
         binding: u32,
         settings: DetectSettings,
-        model: Arc<Model>,
+        model: Arc<Detectors>,
         events: Arc<AtomicU64>,
         out: Arc<dyn Sender>,
     ) -> Self {
@@ -710,8 +715,9 @@ impl Run {
                 let decoder_changed = settings.decoder != self.settings.decoder;
                 let rate_changed = settings.analysis_fps != self.settings.analysis_fps;
                 self.settings = settings;
+                let width = analysis_width(&self.model);
                 self.choose_model(true);
-                if rate_changed {
+                if rate_changed || width != analysis_width(&self.model) {
                     self.restart();
                 }
                 if decoder_changed {
@@ -753,7 +759,11 @@ impl Run {
                 let layout = picture.layout;
                 if self.raw_layout != Some(layout) || self.decoder.is_none() {
                     self.restart();
-                    match Decoder::raw(layout, self.settings.analysis_fps) {
+                    match Decoder::raw(
+                        layout,
+                        self.settings.analysis_fps,
+                        analysis_width(&self.model),
+                    ) {
                         Ok(decoder) => {
                             self.decoder = Some(decoder);
                             self.raw_layout = Some(layout);
@@ -849,8 +859,8 @@ impl Run {
                 scaling::plan(
                     pick.element,
                     (format.width, format.height),
-                    TARGET.0,
-                    TARGET.1,
+                    analysis_width(&self.model) as u32,
+                    None,
                     &self.failed_scalers,
                     &|name| gstreamer::ElementFactory::find(name).is_some(),
                 )
@@ -859,7 +869,13 @@ impl Run {
             };
             self.current_hardware = pick.hardware;
             self.current_scaler = gpu.map(|gpu| gpu.scaler);
-            match Decoder::new(format, pick.element, self.settings.analysis_fps, gpu) {
+            match Decoder::new(
+                format,
+                pick.element,
+                self.settings.analysis_fps,
+                analysis_width(&self.model),
+                gpu,
+            ) {
                 Ok(decoder) => {
                     tracing::info!(
                         binding = self.binding,
@@ -1036,7 +1052,7 @@ impl Run {
         };
         let notes: Vec<&str> = decoding_notes
             .into_iter()
-            .chain([&engine_note])
+            .chain([&engine_note, &self.model.note])
             .filter_map(|note| note.as_deref())
             .collect();
         self.detail = (!notes.is_empty()).then(|| notes.join("; "));
@@ -1440,7 +1456,7 @@ mod pipeline_tests {
 
     /// Decode the clip on `element`; the first analysed picture.
     fn first_picture(element: &str, gpu: Option<GpuScale>) -> anyhow::Result<AnalyzedPicture> {
-        let decoder = Decoder::new(&format(), element, 5, gpu)?;
+        let decoder = Decoder::new(&format(), element, 5, ANALYSIS_WIDTH, gpu)?;
         let units = clip();
         assert!(units.len() > 10, "the clip has pictures");
         for unit in &units {
@@ -1513,7 +1529,14 @@ mod pipeline_tests {
             if !installed(decoder) {
                 continue;
             }
-            let gpu = scaling::plan(decoder, (1280, 720), TARGET.0, TARGET.1, &[], &installed);
+            let gpu = scaling::plan(
+                decoder,
+                (1280, 720),
+                ANALYSIS_WIDTH as u32,
+                None,
+                &[],
+                &installed,
+            );
             match gpu {
                 Some(gpu) => {
                     eprintln!(
@@ -1543,7 +1566,7 @@ mod pipeline_tests {
                 width: 416,
                 height: 234,
             };
-            assert!(Decoder::new(&format(), "avdec_h264", 5, Some(gpu)).is_err());
+            assert!(Decoder::new(&format(), "avdec_h264", 5, ANALYSIS_WIDTH, Some(gpu)).is_err());
         }
     }
 
@@ -1588,7 +1611,7 @@ mod fallback_tests {
         Run::new(
             1,
             DetectSettings::default(),
-            detector::shared().unwrap(),
+            detector::as_started().unwrap(),
             Arc::new(AtomicU64::new(0)),
             Arc::new(Quiet),
         )
@@ -1689,7 +1712,7 @@ mod fallback_tests {
         let mut run = Run::new(
             1,
             DetectSettings::default(),
-            detector::shared().unwrap(),
+            detector::as_started().unwrap(),
             Arc::new(AtomicU64::new(0)),
             sent.clone(),
         );
@@ -1766,7 +1789,7 @@ mod fallback_tests {
         let mut run = Run::new(
             1,
             settings,
-            detector::shared().unwrap(),
+            detector::as_started().unwrap(),
             Arc::new(AtomicU64::new(0)),
             sent.clone(),
         );
@@ -1846,7 +1869,7 @@ mod fallback_tests {
         let mut run = Run::new(
             1,
             settings,
-            detector::shared().unwrap(),
+            detector::as_started().unwrap(),
             Arc::new(AtomicU64::new(0)),
             sent.clone(),
         );
@@ -1907,7 +1930,7 @@ mod fallback_tests {
         let mut run = Run::new(
             1,
             settings,
-            detector::shared().unwrap(),
+            detector::as_started().unwrap(),
             Arc::new(AtomicU64::new(0)),
             sent.clone(),
         );

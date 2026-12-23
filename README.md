@@ -339,10 +339,46 @@ object labelled with its class and confidence, such as `Car 87%`, in its class c
 counts and grey while it does not, `· still` when stationary; on by default) and `zones`.
 
 **Classes come from the model.** NeuroWatch learns the class list from the plugin, so another
-model brings its own classes with a class file beside it; see [models/README.md](models/README.md).
+model brings its own classes; see [Your own models](#your-own-models).
 Bindings saved by v0.1.1 (Report: people, vehicles, animals, one confidence) are converted on
 load: vehicles become bicycle, car, motorcycle, bus and truck, animals bird, cat, dog, horse,
 sheep, cow, elephant, bear, zebra and giraffe, each at the old confidence.
+
+### Your own models
+
+Add as many as 16 models of your own. They run beside the built-in one, on the same pictures, so
+one camera can look for people with the built-in model and forklifts with yours:
+
+```bash
+nw-detect models add forklifts.onnx --name "Site model"   # checks it, then copies it in
+nw-detect models list
+nw-detect models remove site_model
+systemctl --user restart nw-detect                        # restart the plugin after a change
+```
+
+(The Linux packages install the program as `/opt/nw-detect/bin/nw-detect`.) What the model detects
+then appears under **What to detect** in every camera's settings, in NeuroWatch and the web portal,
+with the same confidence, size, area and alert settings as any other kind. A kind two models know is
+listed twice, the added one with its model's name: `Person (Site model)`. Choose the one you want;
+choosing both gives an event from each.
+
+- **Formats:** ONNX exports of YOLOX, YOLOv5, v7, v8, v9, v10, v11, v12 and YOLO26 detection
+  models, with a fixed square input (for example 640×640). Of these, YOLOX and YOLOv8 were tried
+  with a real model; the others are read by their published output layout.
+- **Names** come from the export itself (YOLO exports carry them), or from a
+  [class file](models/README.md#class-file) beside the model or given with `--classes`. To rename a
+  kind, edit `label` in the `.json` that `models add` names.
+- **Cost:** a camera runs only the models it chose something of, one after the other. A 640×640
+  model takes several times the built-in one's time; the camera's status shows the total. Pictures
+  are analysed as wide as the largest chosen model needs (at most 1280 pixels).
+- **A model that does not load** leaves the others running, and the cameras that chose it say why.
+  Settings for its kinds are kept.
+- **Where:** `~/.local/state/neurowatch/plugins/nw-detect/models` (Windows:
+  `%LOCALAPPDATA%\neurowatch\plugins\nw-detect\models`), or `--models DIR`. Models are only added on the
+  plugin's own computer: neither NeuroWatch nor its portal can make the plugin load a file. Add only
+  models you trust, and check their licence.
+
+`--model PATH` is different: it replaces the built-in model.
 
 **Speed.** On the development PC (a laptop CPU) one picture takes about 40 ms with the built-in
 YOLOX-Nano, so two pictures a second per camera use under a tenth of one core. This is a single

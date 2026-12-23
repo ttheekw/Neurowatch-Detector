@@ -103,6 +103,38 @@ impl ClassList {
         })
     }
 
+    /// These classes, then each added model's (`(id, its list)`), whose ids
+    /// become `<id>__<class id>`. A label two models share says whose it is:
+    /// `Person (Site model)`.
+    pub fn joined(&self, added: &[(&str, &ClassList)]) -> Self {
+        let mut times: HashMap<String, usize> = HashMap::new();
+        for class in added
+            .iter()
+            .flat_map(|(_, list)| list.iter())
+            .chain(self.iter())
+        {
+            *times.entry(class.label.to_lowercase()).or_default() += 1;
+        }
+        let mut all = self.clone();
+        for (id, list) in added {
+            for class in list.iter() {
+                let mut class = class.clone();
+                // Adding a model changes no camera until someone chooses.
+                class.default = false;
+                class.id = Arc::from(format!("{id}{}{}", crate::models::SEPARATOR, class.id));
+                if times[&class.label.to_lowercase()] > 1 {
+                    // NeuroWatch shows 64 characters: keep room for the model.
+                    let whose: String = list.name.chars().take(24).collect();
+                    let label: String = class.label.chars().take(37).collect();
+                    class.label = Arc::from(format!("{label} ({whose})"));
+                }
+                all.by_id.insert(Arc::clone(&class.id), all.classes.len());
+                all.classes.push(class);
+            }
+        }
+        all
+    }
+
     /// The built-in model's classes.
     pub fn built_in() -> Result<Self, String> {
         Self::parse(BUILT_IN)

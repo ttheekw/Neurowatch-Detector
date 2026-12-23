@@ -13,6 +13,13 @@ use serde_json::{json, Value};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+/// The built-in model and, beside it, the fixture model as one a user added.
+fn load_models() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let options = nw_detect::engine::EngineOptions::default();
+    nw_detect::detector::install_all(None, None, Some(&folder), &options).unwrap();
+}
+
 struct Node {
     conn: UnixStream,
     next_id: u64,
@@ -21,7 +28,7 @@ struct Node {
 impl Node {
     fn connect() -> Self {
         // The daemon loads its model at start, before any recorder connects.
-        nw_detect::detector::shared().unwrap();
+        load_models();
         let (node, plugin) = UnixStream::pair().unwrap();
         let reader = plugin.try_clone().unwrap();
         std::thread::spawn(move || server::serve(reader, plugin, Options::default()));
@@ -222,7 +229,7 @@ fn a_camera_is_analysed_with_nothing_reported_in_an_empty_scene() {
     let manifest = hello(&mut node);
     assert_eq!(manifest["id"], "nw.detect");
     assert_eq!(manifest["event_kinds"][0]["id"], "person");
-    assert_eq!(manifest["event_kinds"].as_array().map(Vec::len), Some(80));
+    assert_eq!(manifest["event_kinds"].as_array().map(Vec::len), Some(81));
     assert!(manifest["config_schema"]["properties"]["classes"].is_object());
 
     // The CPU, named: what the status reports is then known.
@@ -372,6 +379,37 @@ fn a_person_in_the_picture_is_reported_boxed_and_ended() {
         numbers(method::EVENT_END),
         "every event that started ended"
     );
+}
+
+/// A camera that chose something of an added model: offered beside the
+/// built-in kinds, found on real video, reported and boxed under its name.
+#[test]
+fn an_added_models_kinds_are_offered_and_reported() {
+    let mut node = Node::connect();
+    let manifest = hello(&mut node);
+    let kinds = manifest["event_kinds"].as_array().unwrap();
+    assert_eq!(kinds[0], json!({"id": "person", "label": "Person"}));
+    let added: Vec<&Value> = kinds
+        .iter()
+        .filter(|kind| kind["id"].as_str().unwrap().starts_with("motion__"))
+        .collect();
+    assert!(!added.is_empty() && kinds.len() == 80 + added.len());
+    let id = added[0]["id"].as_str().unwrap();
+    let config = json!({"classes": [{"id": "person"}, {"id": id, "confidence": 10, "confirm": 10}],
+                        "min_duration_sec": 0.0, "decoder": "software", "analysis_fps": 5});
+    node.call(
+        method::ATTACH,
+        json!({"binding": 9, "camera": {"id": "cam-9", "name": "Yard"}, "config": config}),
+    )
+    .0
+    .unwrap();
+    let boxed = |p: &Value| p["layer"] == "objects" && p["items"][0]["type"] == "box";
+    let seen = analyse(&mut node, 9, ball_units(100), 320, 240, &|seen| {
+        seen.iter().any(|(m, _)| m == method::EVENT_START)
+            && seen.iter().any(|(m, p)| m == method::OVERLAY && boxed(p))
+    });
+    let start = seen.iter().find(|(m, _)| m == method::EVENT_START);
+    assert_eq!(start.expect("an event").1["kind"], id);
 }
 
 /// Joining a stream already running gives large timestamps from the first
@@ -974,7 +1012,7 @@ impl Drop for Codes {
 fn connect(access: &std::sync::Arc<nw_detect::access::Access>, silence: Duration) -> UnixStream {
     // The daemon loads its model at start; a slow first load must not count
     // as a recorder's silence.
-    nw_detect::detector::shared().unwrap();
+    load_models();
     let (node, plugin) = UnixStream::pair().unwrap();
     let access = std::sync::Arc::clone(access);
     let options = Options {
