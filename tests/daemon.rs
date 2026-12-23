@@ -612,7 +612,7 @@ fn a_person_in_a_parked_car_spot_still_raises_an_alert_and_is_boxed() {
         ];
         let kept = keep(found, &settings);
         objects.observe(&kept, &settings, now_ms);
-        actions.extend(activity.observe(&objects.presence(&settings, now_ms), now_ms));
+        actions.extend(activity.observe(&objects.presence(&settings, now_ms), now_ms, None));
         let boxes = drawing::objects(&objects, &settings, now_ms);
         assert_eq!(boxes.len(), 1);
         assert!(
@@ -722,7 +722,7 @@ fn area_box_sizes_decide_which_detections_become_events() {
     for now in [0, 500] {
         objects.observe(&kept, &settings, now);
         assert!(activity
-            .observe(&objects.presence(&settings, now), now)
+            .observe(&objects.presence(&settings, now), now, None)
             .is_empty());
     }
     objects.observe(&kept, &settings, 1000);
@@ -730,7 +730,7 @@ fn area_box_sizes_decide_which_detections_become_events() {
     assert_eq!(present.len(), 2);
     assert_eq!(present[0].zones, ["gate"]);
     assert_eq!(present[1].zones, ["drive"]);
-    let actions = activity.observe(&present, 1000);
+    let actions = activity.observe(&present, 1000, None);
     assert_eq!(
         actions
             .iter()
@@ -749,7 +749,7 @@ fn area_box_sizes_decide_which_detections_become_events() {
     let kept = keep(vec![person(0.45, 0.04)], &settings);
     assert!(kept.is_empty());
     objects.observe(&kept, &settings, 2000);
-    let actions = activity.observe(&objects.presence(&settings, 2000), 2000);
+    let actions = activity.observe(&objects.presence(&settings, 2000), 2000, None);
     assert_eq!(
         actions
             .iter()
