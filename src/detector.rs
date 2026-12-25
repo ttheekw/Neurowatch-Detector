@@ -2623,10 +2623,6 @@ pub(crate) mod tests {
                 finished(&model.slot);
                 assert_eq!(model.engine().device, Device::TensorRt, "{case}");
                 let mut expected = vec!["cached", "load", "forget", "accelerate"];
-                if load == Outcome::Panics {
-                    // Caught on the way: forgotten after.
-                    expected.swap(2, 3);
-                }
                 expected.extend(["available", "cached, patiently"]);
                 expected.extend(built);
                 expected.push("keep");
