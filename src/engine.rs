@@ -10,10 +10,18 @@
 //! Nothing here stops detection: a runtime that is missing, a device that
 //! cannot be used, or one whose answers differ from tract's leaves the model
 //! on tract, and the camera's status says why ([`Fallback`]).
+//!
+//! [`Device::Auto`] on CUDA also readies TensorRT in the background, and
+//! moves over to it once it is ready and agrees ([`Backend`]; the detector
+//! does the moving).
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(feature = "onnxruntime")]
+mod kept;
 
 /// Where the model runs (`--device`, and `device` in a camera's settings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -21,7 +29,8 @@ use std::time::Duration;
 pub enum Device {
     /// An accelerator ONNX Runtime can use (CUDA, else DirectML on Windows)
     /// when an ONNX Runtime library is found, else the CPU: without one,
-    /// exactly the CPU as always.
+    /// exactly the CPU as always. On CUDA, TensorRT is readied in the
+    /// background when it is installed, and used once it is ready.
     #[default]
     Auto,
     /// tract on the CPU.
@@ -118,7 +127,9 @@ impl Device {
     }
 
     /// What [`Device::Auto`] tries, in order, before the CPU. TensorRT is
-    /// left to be asked for: its first start takes minutes.
+    /// not among them: its first start takes minutes, so Automatic starts on
+    /// CUDA and readies it in the background (or loads the engine an earlier
+    /// run built).
     fn automatic() -> impl Iterator<Item = Self> {
         [Self::Cuda, Self::DirectMl]
             .into_iter()
@@ -219,6 +230,209 @@ impl EngineStatus {
 
 /// Reads the model's first output: its shape and its values.
 pub type Decode<'a, R> = &'a dyn Fn(&[usize], &[f32]) -> anyhow::Result<R>;
+
+/// Is given the model's first output: its shape and its values.
+pub type Output<'a> = &'a mut dyn FnMut(&[usize], &[f32]) -> anyhow::Result<()>;
+
+/// The model on an accelerator, as detection runs it ([`OrtRunner`], or a
+/// test's stand-in).
+pub trait Runner: Send + Sync {
+    /// Where it runs.
+    fn device(&self) -> Device;
+    /// The library it came from, for `--check`.
+    fn library(&self) -> &str;
+    /// Run one `[1, 3, size, size]` input; `output` is given the first
+    /// output (its shape, its values).
+    fn run_output(&self, input: &[f32], size: usize, output: Output<'_>) -> anyhow::Result<()>;
+}
+
+impl dyn Runner {
+    /// Run one `[1, 3, size, size]` input; `decode` reads the first output.
+    pub fn run<R>(&self, input: &[f32], size: usize, decode: Decode<'_, R>) -> anyhow::Result<R> {
+        let mut answer = None;
+        self.run_output(input, size, &mut |shape, data| {
+            answer = Some(decode(shape, data)?);
+            Ok(())
+        })?;
+        answer.ok_or_else(|| anyhow::anyhow!("the model gave no output"))
+    }
+}
+
+/// How the model is started on a device. The detector goes through this
+/// ([`system`] outside the tests), so the tests can stand in for ONNX
+/// Runtime, the GPU and TensorRT.
+pub trait Backend: Send + Sync {
+    /// The model on the accelerator `options` ask for ([`accelerate`]).
+    fn accelerate(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+    ) -> Result<Option<Box<dyn Runner>>, Fallback>;
+
+    /// Whether TensorRT built an engine for this model before, on these
+    /// GPUs and with these libraries, so that it loads in seconds; and if so
+    /// whether it is FP16. Never builds anything: it reads a small record,
+    /// looks at a few files and hashes the model. The GPUs are asked once
+    /// ([`GPUS_AT_START`], [`GPUS_IN_BACKGROUND`]); when they have not
+    /// answered within `wait`, the engine is not confirmed (`None`).
+    fn tensorrt_cached(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+        wait: Duration,
+    ) -> Option<bool>;
+
+    /// TensorRT for [`Device::Auto`] from the engine
+    /// [`Backend::tensorrt_cached`] found.
+    fn load_tensorrt(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+        fp16: bool,
+    ) -> Result<Box<dyn Runner>, Fallback>;
+
+    /// Whether TensorRT can be tried here, without disturbing what runs.
+    fn tensorrt_available(&self, options: &EngineOptions) -> Result<(), String>;
+
+    /// Build TensorRT's engine for the model (minutes), in half precision
+    /// (`fp16`, where the GPU has it) or full. One build at a time. It is
+    /// kept for the next start only once it agrees with tract
+    /// ([`Built::settle`]).
+    fn build_tensorrt(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+        fp16: bool,
+    ) -> Result<Built, Fallback>;
+
+    /// Forget the engine kept for the model (it failed), so that it is built
+    /// afresh.
+    fn forget_tensorrt(&self, model: &[u8], options: &EngineOptions);
+}
+
+/// How long a start waits for the GPUs to say what they are, to confirm the
+/// TensorRT engine kept for [`Device::Auto`]. Unanswered by then, Automatic
+/// starts on CUDA, and the background asks again ([`GPUS_IN_BACKGROUND`]).
+pub const GPUS_AT_START: Duration = Duration::from_secs(1);
+
+/// How long the background waits for the GPUs to say what they are.
+pub const GPUS_IN_BACKGROUND: Duration = Duration::from_secs(10);
+
+/// A TensorRT engine just built ([`Backend::build_tensorrt`]).
+pub struct Built {
+    pub runner: Box<dyn Runner>,
+    /// Told whether it agreed with tract: the engine is then kept for the
+    /// next start, or removed.
+    pub settle: Box<dyn FnOnce(bool) + Send>,
+}
+
+/// ONNX Runtime on this machine.
+struct System;
+
+/// The [`Backend`] detection uses: ONNX Runtime on this machine.
+pub fn system() -> Arc<dyn Backend> {
+    Arc::new(System)
+}
+
+impl Backend for System {
+    fn accelerate(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+    ) -> Result<Option<Box<dyn Runner>>, Fallback> {
+        accelerate(model, options).map(|runner| runner.map(|r| Box::new(r) as Box<dyn Runner>))
+    }
+
+    fn tensorrt_cached(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+        wait: Duration,
+    ) -> Option<bool> {
+        #[cfg(feature = "onnxruntime")]
+        return accelerated::tensorrt_cached(model, options, wait);
+        #[cfg(not(feature = "onnxruntime"))]
+        {
+            let _ = (model, options, wait);
+            None
+        }
+    }
+
+    fn load_tensorrt(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+        fp16: bool,
+    ) -> Result<Box<dyn Runner>, Fallback> {
+        #[cfg(feature = "onnxruntime")]
+        return accelerated::load_tensorrt(model, options, fp16)
+            .map(|runner| Box::new(runner) as Box<dyn Runner>);
+        #[cfg(not(feature = "onnxruntime"))]
+        {
+            let _ = (model, options, fp16);
+            Err(no_tensorrt())
+        }
+    }
+
+    fn tensorrt_available(&self, options: &EngineOptions) -> Result<(), String> {
+        #[cfg(feature = "onnxruntime")]
+        return accelerated::tensorrt_available(options);
+        #[cfg(not(feature = "onnxruntime"))]
+        {
+            let _ = options;
+            Err(no_tensorrt().why)
+        }
+    }
+
+    fn build_tensorrt(
+        &self,
+        model: &[u8],
+        options: &EngineOptions,
+        fp16: bool,
+    ) -> Result<Built, Fallback> {
+        #[cfg(feature = "onnxruntime")]
+        return accelerated::build_tensorrt(model, options, fp16);
+        #[cfg(not(feature = "onnxruntime"))]
+        {
+            let _ = (model, options, fp16);
+            Err(no_tensorrt())
+        }
+    }
+
+    fn forget_tensorrt(&self, model: &[u8], options: &EngineOptions) {
+        #[cfg(feature = "onnxruntime")]
+        accelerated::forget_tensorrt(model, options);
+        #[cfg(not(feature = "onnxruntime"))]
+        let _ = (model, options);
+    }
+}
+
+#[cfg(not(feature = "onnxruntime"))]
+fn no_tensorrt() -> Fallback {
+    Fallback::new(
+        Device::TensorRt,
+        "no TensorRT",
+        "this build has no ONNX Runtime support",
+    )
+}
+
+/// Let the calling thread give way to the others: TensorRT's build beside
+/// live detection. Threads it starts inherit it (Linux).
+pub fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain call. On Linux the nice value is the calling thread's.
+    unsafe {
+        libc::nice(10);
+    }
+    #[cfg(windows)]
+    // SAFETY: a plain call on the calling thread's own pseudo-handle.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 
 /// How long the last few pictures took to detect: a rolling average.
 #[derive(Debug, Clone, Default)]
@@ -354,6 +568,20 @@ mod unaccelerated {
         }
     }
 
+    impl super::Runner for OrtRunner {
+        fn device(&self) -> Device {
+            match *self {}
+        }
+
+        fn library(&self) -> &str {
+            match *self {}
+        }
+
+        fn run_output(&self, _: &[f32], _: usize, _: super::Output<'_>) -> anyhow::Result<()> {
+            match *self {}
+        }
+    }
+
     pub fn accelerate(_: &[u8], options: &EngineOptions) -> Result<Option<OrtRunner>, Fallback> {
         match options.device.candidates().first() {
             None => Ok(None),
@@ -368,7 +596,7 @@ mod unaccelerated {
 
 #[cfg(feature = "onnxruntime")]
 mod accelerated {
-    use super::{Device, EngineOptions, Fallback};
+    use super::{kept, Device, EngineOptions, Fallback};
     use ort::ep::{DirectML, ExecutionProvider, OpenVINO, TensorRT, CUDA};
     use ort::session::{builder::GraphOptimizationLevel, Session};
     use ort::value::TensorRef;
@@ -422,6 +650,15 @@ mod accelerated {
             size: usize,
             decode: super::Decode<'_, R>,
         ) -> anyhow::Result<R> {
+            self.with_output(input, size, decode)
+        }
+
+        fn with_output<R>(
+            &self,
+            input: &[f32],
+            size: usize,
+            decode: impl FnOnce(&[usize], &[f32]) -> anyhow::Result<R>,
+        ) -> anyhow::Result<R> {
             let tensor = TensorRef::from_array_view(([1usize, 3, size, size], input))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut session = self
@@ -439,6 +676,25 @@ mod accelerated {
                 .map(|n| usize::try_from(*n).unwrap_or(0))
                 .collect();
             decode(&shape, data)
+        }
+    }
+
+    impl super::Runner for OrtRunner {
+        fn device(&self) -> Device {
+            self.device
+        }
+
+        fn library(&self) -> &str {
+            &self.library
+        }
+
+        fn run_output(
+            &self,
+            input: &[f32],
+            size: usize,
+            output: super::Output<'_>,
+        ) -> anyhow::Result<()> {
+            self.with_output(input, size, output)
         }
     }
 
@@ -476,8 +732,10 @@ mod accelerated {
 
     /// Load ONNX Runtime for the process (once it loaded, that one stays);
     /// the library's path.
+    /// The ONNX Runtime library loaded, once one is.
+    static LOADED: Mutex<Option<String>> = Mutex::new(None);
+
     fn load_runtime(asked: Option<&Path>) -> Result<String, String> {
-        static LOADED: Mutex<Option<String>> = Mutex::new(None);
         let mut loaded = LOADED.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(library) = loaded.as_ref() {
             return Ok(library.clone());
@@ -540,8 +798,9 @@ mod accelerated {
             };
             let mut result = Err(String::new());
             for openvino in kinds {
-                result = std::panic::catch_unwind(|| session_on(model, device, openvino, options))
-                    .unwrap_or_else(|_| Err(format!("{} stopped", device.shown())));
+                result =
+                    std::panic::catch_unwind(|| session_on(model, device, openvino, options, None))
+                        .unwrap_or_else(|_| Err(format!("{} stopped", device.shown())));
                 if result.is_ok() {
                     break;
                 }
@@ -577,12 +836,20 @@ mod accelerated {
         ))
     }
 
+    /// Where TensorRT keeps its engines.
+    fn cache_dir(options: &EngineOptions) -> PathBuf {
+        options.cache.clone().unwrap_or_else(std::env::temp_dir)
+    }
+
     /// A session on `device` and its input's name, or why not (in words).
+    /// `automatic`: TensorRT for [`Device::Auto`], with FP16 or not (None:
+    /// TensorRT as asked for, as always).
     fn session_on(
         model: &[u8],
         device: Device,
         openvino: &str,
         options: &EngineOptions,
+        automatic: Option<bool>,
     ) -> Result<(Session, String), String> {
         let advise = |error: &dyn std::fmt::Display| {
             let error = error.to_string();
@@ -614,22 +881,27 @@ mod accelerated {
                 cuda.register(&mut builder).map_err(|e| advise(&e))?;
             }
             Device::TensorRt => {
-                let cache = options.cache.clone().unwrap_or_else(std::env::temp_dir);
+                let cache = cache_dir(options);
                 std::fs::create_dir_all(&cache).ok();
-                let tensorrt = TensorRT::default()
+                let mut tensorrt = TensorRT::default()
                     .with_engine_cache(true)
                     .with_engine_cache_path(cache.display())
-                    .with_engine_cache_prefix("nw_detect")
+                    .with_engine_cache_prefix(kept::PREFIX)
                     .with_timing_cache(true)
                     .with_timing_cache_path(cache.display());
+                if let Some(fp16) = automatic {
+                    tensorrt = tensorrt.with_fp16(fp16);
+                }
                 provider_present(&tensorrt)?;
                 tensorrt.register(&mut builder).map_err(|e| advise(&e))?;
                 // What TensorRT cannot run goes to CUDA, then the CPU.
                 if let Err(error) = CUDA::default().register(&mut builder) {
                     tracing::debug!(%error, "No CUDA beside TensorRT");
                 }
-                tracing::info!(cache = %cache.display(),
-                    "TensorRT builds its engine for this GPU on the first start: that takes minutes");
+                if automatic.is_none() {
+                    tracing::info!(cache = %cache.display(),
+                        "TensorRT builds its engine for this GPU on the first start: that takes minutes");
+                }
             }
             Device::OpenVino => {
                 let openvino = OpenVINO::default().with_device_type(openvino);
@@ -651,12 +923,133 @@ mod accelerated {
         Ok((session, input))
     }
 
+    /// TensorRT for [`Device::Auto`]: from the engine kept in the cache, or
+    /// building it there (`fp16`: in half precision).
+    fn tensorrt_auto(
+        model: &[u8],
+        options: &EngineOptions,
+        fp16: bool,
+    ) -> Result<OrtRunner, String> {
+        let library = load_runtime(options.onnxruntime.as_deref())?;
+        let (session, input) = std::panic::catch_unwind(|| {
+            session_on(model, Device::TensorRt, "", options, Some(fp16))
+        })
+        .unwrap_or_else(|_| Err("TensorRT stopped".into()))?;
+        Ok(OrtRunner {
+            session: Mutex::new(session),
+            input,
+            device: Device::TensorRt,
+            library,
+        })
+    }
+
+    /// The ONNX Runtime library in use, or the one that would be loaded.
+    fn runtime_path(asked: Option<&Path>) -> Option<PathBuf> {
+        let loaded = LOADED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        loaded.map(PathBuf::from).or_else(|| {
+            runtime_candidates(asked)
+                .into_iter()
+                .find(|path| path.is_file())
+        })
+    }
+
+    /// [`super::Backend::tensorrt_cached`].
+    pub fn tensorrt_cached(
+        model: &[u8],
+        options: &EngineOptions,
+        wait: std::time::Duration,
+    ) -> Option<bool> {
+        let runtime = runtime_path(options.onnxruntime.as_deref())?;
+        kept::kept(
+            &cache_dir(options),
+            &kept::model_id(model),
+            Some(&runtime),
+            || kept::gpus(wait),
+        )
+    }
+
+    /// [`super::Backend::load_tensorrt`].
+    pub fn load_tensorrt(
+        model: &[u8],
+        options: &EngineOptions,
+        fp16: bool,
+    ) -> Result<OrtRunner, Fallback> {
+        tensorrt_auto(model, options, fp16).map_err(tensorrt_failed)
+    }
+
+    fn tensorrt_failed(why: String) -> Fallback {
+        Fallback::new(
+            Device::TensorRt,
+            "TensorRT failed",
+            format!("TensorRT could not be used: {why}"),
+        )
+    }
+
+    /// [`super::Backend::tensorrt_available`].
+    pub fn tensorrt_available(options: &EngineOptions) -> Result<(), String> {
+        load_runtime(options.onnxruntime.as_deref())?;
+        match std::panic::catch_unwind(|| TensorRT::default().is_available()) {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(gpu_advice(Device::TensorRt, "not enabled in this build")),
+            Ok(Err(error)) => Err(gpu_advice(Device::TensorRt, &error.to_string())),
+            Err(_) => Err("TensorRT stopped".into()),
+        }
+    }
+
+    /// [`super::Backend::build_tensorrt`].
+    pub fn build_tensorrt(
+        model: &[u8],
+        options: &EngineOptions,
+        fp16: bool,
+    ) -> Result<super::Built, Fallback> {
+        static BUILDING: Mutex<()> = Mutex::new(());
+        let _one = BUILDING.lock().unwrap_or_else(|p| p.into_inner());
+        let cache = cache_dir(options);
+        let before = kept::engines(&cache);
+        let mut built = tensorrt_auto(model, options, fp16);
+        // A build cut short (the plugin stopped) can leave a damaged
+        // engine, which ONNX Runtime refuses rather than builds again.
+        if let Some(damaged) = built.as_ref().err().and_then(|e| kept::damaged(e, &cache)) {
+            tracing::info!(engine = %damaged.display(), "TensorRT's kept engine is damaged: built again");
+            let _ = std::fs::remove_file(&damaged);
+            built = tensorrt_auto(model, options, fp16);
+        }
+        let runner = built.map_err(|error| {
+            tracing::debug!(fp16, %error, "TensorRT's engine was not built");
+            tensorrt_failed(error)
+        })?;
+        // What this build made, found while no other build runs: only that
+        // is kept or removed once it has been checked.
+        let made = kept::made(&cache, &before, fp16);
+        let id = kept::model_id(model);
+        let mut libraries = kept::libraries();
+        libraries.push(PathBuf::from(&runner.library));
+        let settle = move |agreed: bool| {
+            if agreed {
+                let gpus = kept::gpus(super::GPUS_IN_BACKGROUND);
+                kept::remember(&cache, &id, fp16, made, &libraries, gpus);
+            } else {
+                kept::discard(&cache, &made);
+            }
+        };
+        Ok(super::Built {
+            runner: Box::new(runner),
+            settle: Box::new(settle),
+        })
+    }
+
+    /// [`super::Backend::forget_tensorrt`].
+    pub fn forget_tensorrt(model: &[u8], options: &EngineOptions) {
+        kept::forget(&cache_dir(options), &kept::model_id(model));
+    }
+
     /// The model in ONNX Runtime on the CPU, from `library`: for the tests
     /// that compare ONNX Runtime's answers with tract's.
     #[cfg(test)]
     pub(crate) fn on_cpu(model: &[u8], library: &Path) -> Result<OrtRunner, String> {
         let library = load_runtime(Some(library))?;
-        let (session, input) = session_on(model, Device::Cpu, "CPU", &EngineOptions::default())?;
+        let (session, input) =
+            session_on(model, Device::Cpu, "CPU", &EngineOptions::default(), None)?;
         Ok(OrtRunner {
             session: Mutex::new(session),
             input,

@@ -423,7 +423,7 @@ then `systemctl --user restart nw-detect`.
 
 | `--device` | Runs on | Needs |
 |---|---|---|
-| `auto` (default) | an accelerator ONNX Runtime can use (CUDA, else DirectML on Windows) when an ONNX Runtime library is found, else the CPU | nothing: without ONNX Runtime it is the CPU, as before |
+| `auto` (default) | an accelerator ONNX Runtime can use (CUDA, else DirectML on Windows) when an ONNX Runtime library is found, else the CPU; on CUDA it moves to TensorRT by itself when TensorRT is installed (see below) | nothing: without ONNX Runtime it is the CPU, as before |
 | `cpu` | the CPU, with tract | nothing |
 | `cuda` | NVIDIA GPUs (Linux x86_64/ARM64, Windows) | NVIDIA driver, CUDA 12, cuDNN 9, ONNX Runtime's GPU package |
 | `tensorrt` | NVIDIA GPUs through TensorRT | as `cuda`, plus TensorRT 10; the first start builds an engine for the GPU (minutes), kept under the plugin's state folder |
@@ -442,6 +442,36 @@ log, on the camera's page in NeuroWatch and the portal, and in `--check`. Saving
 the device again. The library's path is not a setting in the apps, so nobody who can only change settings
 can make the plugin load a file. ONNX Runtime's answers have been compared with tract's on its
 CPU provider; the accelerators themselves have not been tried on real hardware yet.
+
+**TensorRT with Automatic.** TensorRT is faster than CUDA on the same GPU, but its first start
+builds an engine for the model and the GPU, which takes minutes. Automatic never waits for that:
+
+- It starts on CUDA, so detection works at once. When TensorRT 10 is installed, it builds the
+  engine on a background thread of low priority (in half precision, FP16, when the GPU supports
+  it), compares its answers with the CPU's, and then moves detection over to TensorRT. If the FP16
+  engine does not build or its answers differ, it builds one in full precision (FP32) in the
+  background before giving up. No picture is dropped: pictures already on CUDA finish there. The
+  log says `Detection moved to TensorRT` and the camera's status changes from `CUDA detection` to
+  `TensorRT detection`.
+- The engine that agreed is kept in the `tensorrt` folder under the plugin's state folder, with a
+  small record of the model, the GPU and the ONNX Runtime, CUDA and TensorRT libraries it was built
+  for. On the next start, if all of them are still the same, Automatic loads TensorRT straight
+  away (seconds). If anything has changed, it starts on CUDA and builds a new engine in the
+  background. The start asks the GPU which it is for at most a second; if it has not answered by
+  then, Automatic starts on CUDA and loads the kept engine in the background instead.
+- If the engine kept from an earlier start does not load or does not agree, Automatic starts on
+  CUDA in the same way and readies TensorRT again in the background on the same run (in full
+  precision, if the kept FP16 engine ran but its answers differed).
+- Without TensorRT, or if no engine builds or none agrees, detection stays on CUDA. Nothing is
+  interrupted, and the log says why once.
+- If CUDA has meanwhile failed over to the CPU, or the camera's settings were saved and the device
+  was tried again, a finished engine is not used. Removing a model while its engine builds is
+  safe: the build finishes on its own and is discarded.
+
+A camera set to **NVIDIA GPU (CUDA)** or **NVIDIA GPU (TensorRT)**, or `--device cuda` or
+`--device tensorrt`, works as before: CUDA stays on CUDA (with its own copy of the model on the GPU beside
+Automatic's), and TensorRT builds its own engine (in
+full precision) on its first start.
 
 **Processor threads** in a camera's settings (or `--threads N`, `NW_DETECT_THREADS`, where it is 0) sets how
 many threads work on one picture: tract's matrix

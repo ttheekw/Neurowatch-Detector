@@ -3,6 +3,11 @@
 //! accelerator ONNX Runtime can use runs it instead when one is asked for
 //! and works ([`crate::engine`]); tract stays loaded to take over.
 //!
+//! Automatic ([`Device::Auto`]) never waits for TensorRT: it loads the engine
+//! an earlier run built when there is one, else starts on CUDA while TensorRT
+//! is readied on a background thread, and moves over once that agrees with
+//! tract ([`Slot::load`], [`Warming`]).
+//!
 //! Each model is loaded once per process ([`install`], [`shared`]); a camera
 //! runs the ones whose classes it chose ([`for_camera`], [`Detectors`]), where
 //! its settings say, and cameras with the same choice share them. A picture goes in as RGB of any size; it is
@@ -11,7 +16,7 @@
 //! thinned with per-class non-maximum suppression. What the model's classes are comes
 //! from its class file ([`ClassList`]).
 use crate::classes::ClassList;
-use crate::engine::{Device, EngineOptions, EngineStatus, Fallback, OrtRunner};
+use crate::engine::{Backend, Device, EngineOptions, EngineStatus, Fallback, Runner};
 use crate::models::Layout;
 use crate::settings::DetectSettings;
 use std::borrow::Cow;
@@ -35,9 +40,83 @@ type Plan = Arc<TypedSimplePlan>;
 
 /// The model on one device, shared by every camera that runs there.
 struct Accelerator {
-    runner: OrtRunner,
+    runner: Box<dyn Runner>,
     /// Its failures in a row.
     failures: AtomicU32,
+}
+
+impl Accelerator {
+    fn new(runner: Box<dyn Runner>) -> Arc<Self> {
+        Arc::new(Self {
+            runner,
+            failures: AtomicU32::new(0),
+        })
+    }
+}
+
+/// What an accelerator's answers are checked against: the model on tract.
+/// It does not hold the model: TensorRT readied in the background lets go of
+/// a model that is removed meanwhile.
+#[derive(Clone)]
+struct Reference {
+    plan: Weak<TypedSimplePlan>,
+    size: usize,
+    layout: Layout,
+    /// The model's name, for the log.
+    name: String,
+}
+
+impl Reference {
+    fn of(model: &Model) -> Self {
+        Self {
+            plan: Arc::downgrade(&model.plan),
+            size: model.size,
+            layout: model.layout,
+            name: model.name.clone(),
+        }
+    }
+
+    fn check(&self, runner: Box<dyn Runner>) -> Result<Box<dyn Runner>, Fallback> {
+        let Some(plan) = self.plan.upgrade() else {
+            return Err(failed(runner.device(), "the model was removed"));
+        };
+        check_agrees(&plan, self.size, self.layout, runner)
+    }
+
+    /// Whether the model is still loaded: an engine is not judged by a
+    /// check that failed only because it is not.
+    fn present(&self) -> bool {
+        self.plan.strong_count() > 0
+    }
+}
+
+/// What Automatic made of the TensorRT engine an earlier run kept.
+enum Kept {
+    /// There is none (for this model, GPU and libraries), or the GPUs did
+    /// not say in time which they are.
+    None,
+    Loaded(Box<dyn Runner>),
+    /// There was one, and it did not load or did not agree with tract: it
+    /// is forgotten, and TensorRT readied again in the background.
+    Failed(Precisions),
+}
+
+/// Which TensorRT engines the background tries to build, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Precisions {
+    /// Half precision (FP16), then full if that fails or disagrees.
+    Both,
+    /// Only full precision: an FP16 engine ran and disagreed already.
+    Full,
+}
+
+impl Precisions {
+    fn fp16(self) -> &'static [bool] {
+        match self {
+            Self::Both => &[true, false],
+            Self::Full => &[false],
+        }
+    }
 }
 
 /// What became of the device asked for.
@@ -53,13 +132,20 @@ enum Progress {
 struct Slot {
     wanted: Device,
     progress: Mutex<Progress>,
+    /// How devices are started: ONNX Runtime, or the tests' stand-in.
+    backend: Arc<dyn Backend>,
+    /// TensorRT being readied for Automatic in the background, while it is:
+    /// nothing waits for it.
+    warming: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Slot {
-    fn new(wanted: Device, progress: Progress) -> Self {
+    fn new(wanted: Device, progress: Progress, backend: Arc<dyn Backend>) -> Self {
         Self {
             wanted,
             progress: Mutex::new(progress),
+            backend,
+            warming: Mutex::new(None),
         }
     }
 
@@ -76,33 +162,44 @@ impl Slot {
 
     /// Load the accelerator ([`Progress::Loading`] until then). Only one is
     /// loaded at a time.
-    fn load(
-        &self,
-        bytes: &[u8],
-        options: &EngineOptions,
-        plan: &Plan,
-        size: usize,
-        layout: Layout,
-    ) {
+    ///
+    /// Automatic first takes the TensorRT engine an earlier run built, when
+    /// it is there for this model and GPU and agrees with tract; else it
+    /// starts as always (CUDA, DirectML on Windows, the CPU), and on CUDA
+    /// readies TensorRT in the background ([`Warming`]). Nothing here
+    /// builds a TensorRT engine for Automatic.
+    fn load(self: &Arc<Self>, bytes: &[u8], options: &EngineOptions, model: &Reference) {
         static LOADING: Mutex<()> = Mutex::new(());
         let _one = locked(&LOADING);
         let options = EngineOptions {
             device: self.wanted,
             ..options.clone()
         };
-        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::engine::accelerate(bytes, &options).and_then(|runner| {
-                runner
-                    .map(|runner| check_agrees(plan, size, layout, runner))
-                    .transpose()
-            })
-        }))
-        .unwrap_or_else(|_| Err(failed(self.wanted, "it stopped while starting")));
+        let automatic = self.wanted == Device::Auto;
+        let kept = if automatic {
+            self.kept_tensorrt(bytes, &options, model)
+        } else {
+            Kept::None
+        };
+        let warm = match kept {
+            _ if !automatic => None,
+            Kept::None => Some(Precisions::Both),
+            Kept::Failed(precisions) => Some(precisions),
+            Kept::Loaded(_) => None,
+        };
+        let loaded = match kept {
+            Kept::Loaded(runner) => Ok(Some(runner)),
+            Kept::None | Kept::Failed(_) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.backend
+                        .accelerate(bytes, &options)
+                        .and_then(|runner| runner.map(|runner| model.check(runner)).transpose())
+                }))
+                .unwrap_or_else(|_| Err(failed(self.wanted, "it stopped while starting")))
+            }
+        };
         let progress = match loaded {
-            Ok(Some(runner)) => Progress::Ready(Arc::new(Accelerator {
-                runner,
-                failures: AtomicU32::new(0),
-            })),
+            Ok(Some(runner)) => Progress::Ready(Accelerator::new(runner)),
             Ok(None) => Progress::Cpu(None),
             Err(fallback) => {
                 tracing::warn!(device = fallback.wanted.id(), reason = %fallback.why,
@@ -110,7 +207,92 @@ impl Slot {
                 Progress::Cpu(Some(fallback))
             }
         };
+        let on_cuda = match (&progress, warm) {
+            (Progress::Ready(accelerator), Some(precisions))
+                if accelerator.runner.device() == Device::Cuda =>
+            {
+                Some((Arc::downgrade(accelerator), precisions))
+            }
+            _ => None,
+        };
         *self.progress() = progress;
+        if let Some((cuda, precisions)) = on_cuda {
+            self.warm_up(cuda, precisions, bytes, &options, model);
+        }
+    }
+
+    /// TensorRT from the engine an earlier run built for Automatic, if
+    /// there is one and it agrees with tract. Only what is quick: the GPUs
+    /// are waited for no longer than [`crate::engine::GPUS_AT_START`], and
+    /// nothing is built. One that does not load or agree is forgotten;
+    /// Automatic then starts as always and readies TensorRT again in the
+    /// background.
+    fn kept_tensorrt(&self, bytes: &[u8], options: &EngineOptions, model: &Reference) -> Kept {
+        let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let fp16 =
+                self.backend
+                    .tensorrt_cached(bytes, options, crate::engine::GPUS_AT_START)?;
+            Some(try_kept(&*self.backend, bytes, options, model, fp16))
+        }));
+        match tried {
+            Ok(None) => Kept::None,
+            Ok(Some(Ok(runner))) => {
+                tracing::info!(model = %model.name, "TensorRT loaded from the engine built before");
+                Kept::Loaded(runner)
+            }
+            Ok(Some(Err((precisions, why)))) => {
+                tracing::info!(model = %model.name, reason = %why,
+                    "The TensorRT engine built before is not used: detection starts as usual");
+                Kept::Failed(precisions)
+            }
+            Err(_) => {
+                tracing::info!(model = %model.name, reason = "it stopped while starting",
+                    "The TensorRT engine built before is not used: detection starts as usual");
+                forget(&*self.backend, bytes, options);
+                Kept::Failed(Precisions::Both)
+            }
+        }
+    }
+
+    /// Ready TensorRT for this Automatic slot on a background thread of low
+    /// priority, while `cuda` detects.
+    fn warm_up(
+        self: &Arc<Self>,
+        cuda: Weak<Accelerator>,
+        precisions: Precisions,
+        bytes: &[u8],
+        options: &EngineOptions,
+        model: &Reference,
+    ) {
+        let slot = Arc::downgrade(self);
+        let backend = Arc::clone(&self.backend);
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let options = options.clone();
+        let model = model.clone();
+        let started = std::thread::Builder::new()
+            .name("detect-tensorrt".into())
+            .spawn(move || {
+                crate::engine::lower_priority();
+                let warmed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let job = Warming {
+                        slot: &slot,
+                        cuda: &cuda,
+                        backend: &*backend,
+                        bytes: &bytes,
+                        options: &options,
+                        model: &model,
+                    };
+                    job.run(precisions);
+                }));
+                if warmed.is_err() {
+                    tracing::info!(model = %model.name,
+                        "TensorRT stopped while starting: detection stays on CUDA");
+                }
+            });
+        match started {
+            Ok(handle) => *locked(&self.warming) = Some(handle),
+            Err(error) => tracing::debug!(%error, "TensorRT not readied: detection stays on CUDA"),
+        }
     }
 
     /// `accelerator` failed a picture: after [`GIVE_UP_AFTER`] in a row every
@@ -144,6 +326,167 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Load TensorRT from the engine kept for the model (`fp16`: an FP16 one)
+/// and check it agrees with tract. One that does not is forgotten; the error
+/// says which engines are still worth building, and why.
+fn try_kept(
+    backend: &dyn Backend,
+    bytes: &[u8],
+    options: &EngineOptions,
+    model: &Reference,
+    fp16: bool,
+) -> Result<Box<dyn Runner>, (Precisions, String)> {
+    let checked = backend
+        .load_tensorrt(bytes, options, fp16)
+        .map(|runner| model.check(runner));
+    let (precisions, why) = match checked {
+        Ok(Ok(runner)) => return Ok(runner),
+        // FP16 ran and disagreed: full precision may agree.
+        Ok(Err(fallback)) if fp16 => (Precisions::Full, fallback.why),
+        Ok(Err(fallback)) | Err(fallback) => (Precisions::Both, fallback.why),
+    };
+    if model.present() {
+        forget(backend, bytes, options);
+    }
+    Err((precisions, why))
+}
+
+/// Forget the engine kept for the model, whatever happens.
+fn forget(backend: &dyn Backend, bytes: &[u8], options: &EngineOptions) {
+    let forgot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        backend.forget_tensorrt(bytes, options);
+    }));
+    if forgot.is_err() {
+        tracing::debug!("The TensorRT engine built before could not be forgotten");
+    }
+}
+
+/// TensorRT being readied for an Automatic slot that runs on `cuda`, on the
+/// background thread. It holds neither the slot nor the model (both weakly),
+/// only upgrading the slot for a moment to look at it or move it over.
+struct Warming<'a> {
+    slot: &'a Weak<Slot>,
+    cuda: &'a Weak<Accelerator>,
+    backend: &'a dyn Backend,
+    bytes: &'a [u8],
+    options: &'a EngineOptions,
+    model: &'a Reference,
+}
+
+impl Warming<'_> {
+    /// Ready TensorRT (the engine kept before, else built in `precisions`
+    /// in turn and kept for the next start once it agrees with tract), then
+    /// move the slot over, if it is still on `cuda`. Pictures already on
+    /// CUDA finish there. Anything that goes wrong leaves the slot on CUDA,
+    /// as it was.
+    fn run(&self, precisions: Precisions) {
+        let name = &self.model.name;
+        if !self.wanted() {
+            return;
+        }
+        if let Err(why) = self.backend.tensorrt_available(self.options) {
+            // Said once: most machines with CUDA have no TensorRT.
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::AcqRel) {
+                tracing::info!(reason = %why, "TensorRT is not available: detection stays on CUDA");
+            }
+            return;
+        }
+        tracing::info!(model = %name,
+            "Detection starts on CUDA while TensorRT is readied in the background");
+        let runner = match self.ready(precisions) {
+            Ok(runner) => runner,
+            Err(why) => {
+                tracing::info!(model = %name, reason = %why,
+                    "TensorRT could not be used: detection stays on CUDA");
+                return;
+            }
+        };
+        let Some(slot) = self.slot.upgrade() else {
+            tracing::debug!(model = %name, "TensorRT is ready but no longer wanted");
+            return;
+        };
+        let mut progress = slot.progress();
+        // Looked at and replaced under the one lock: a failed picture or a
+        // new try waits for it, and sees TensorRT (or CUDA, still) after.
+        let replaced = on(&progress, self.cuda)
+            .then(|| std::mem::replace(&mut *progress, Progress::Ready(Accelerator::new(runner))));
+        drop(progress);
+        drop(slot);
+        match replaced {
+            Some(_) => tracing::info!(model = %name, "Detection moved to TensorRT"),
+            None => tracing::debug!(model = %name, "TensorRT is ready but no longer wanted"),
+        }
+    }
+
+    /// Whether the slot is still there and on `cuda`.
+    fn wanted(&self) -> bool {
+        self.slot
+            .upgrade()
+            .is_some_and(|slot| on(&slot.progress(), self.cuda))
+    }
+
+    /// TensorRT that agrees with tract, or why there is none.
+    fn ready(&self, mut precisions: Precisions) -> Result<Box<dyn Runner>, String> {
+        let Self {
+            backend,
+            bytes,
+            options,
+            model,
+            ..
+        } = *self;
+        // An engine kept before that the start could not confirm in time
+        // (the GPUs answered late) is loaded here instead.
+        if let Some(fp16) =
+            backend.tensorrt_cached(bytes, options, crate::engine::GPUS_IN_BACKGROUND)
+        {
+            match try_kept(backend, bytes, options, model, fp16) {
+                Ok(runner) => return Ok(runner),
+                Err((then, why)) => {
+                    tracing::debug!(model = %model.name, reason = %why,
+                        "The TensorRT engine built before is not used: built again");
+                    precisions = then;
+                }
+            }
+        }
+        let mut why = String::from("nothing was built");
+        for &fp16 in precisions.fp16() {
+            if !self.wanted() {
+                return Err("no longer wanted".into());
+            }
+            // One that stops does not keep the other from being tried.
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend
+                    .build_tensorrt(bytes, options, fp16)
+                    .and_then(|built| {
+                        let agrees = model.check(built.runner);
+                        if agrees.is_ok() || model.present() {
+                            (built.settle)(agrees.is_ok());
+                        }
+                        agrees
+                    })
+            }))
+            .unwrap_or_else(|_| Err(failed(Device::TensorRt, "it stopped while building")));
+            match checked {
+                Ok(runner) => return Ok(runner),
+                Err(fallback) => {
+                    tracing::debug!(model = %model.name, fp16, reason = %fallback.why,
+                        "TensorRT's engine is not used");
+                    why = fallback.why;
+                }
+            }
+        }
+        Err(why)
+    }
+}
+
+/// Whether `progress` is on `cuda`. The pointers are compared: `cuda` is
+/// weak, but while it is around its allocation is too, so no other
+/// accelerator can be at its address.
+fn on(progress: &Progress, cuda: &Weak<Accelerator>) -> bool {
+    matches!(progress, Progress::Ready(current) if std::ptr::eq(Arc::as_ptr(current), cuda.as_ptr()))
 }
 
 fn failed(device: Device, why: impl std::fmt::Display) -> Fallback {
@@ -673,14 +1016,20 @@ impl Process {
             Device::Auto => self.options.device,
             chosen => chosen,
         };
-        // Automatic at the start may have found this very device.
+        // Automatic at the start may have found this very device. Not an
+        // NVIDIA one, though: Automatic may move from CUDA to TensorRT, and a
+        // camera that chose one of them stays on it.
         let first = &self.model.slot;
-        if first
-            .accelerator()
-            .is_some_and(|accelerator| accelerator.runner.device() == device)
+        let may_move =
+            first.wanted == Device::Auto && matches!(device, Device::Cuda | Device::TensorRt);
+        if !may_move
+            && first
+                .accelerator()
+                .is_some_and(|accelerator| accelerator.runner.device() == device)
         {
             return Arc::clone(first);
         }
+        let backend = &first.backend;
         let mut slots = locked(&self.slots);
         let (slot, load) = match slots.get(&device).and_then(Weak::upgrade) {
             Some(slot) => {
@@ -697,12 +1046,19 @@ impl Process {
                 let why = format!("{} is not available on this system", device.label());
                 let short = format!("no {}", device.shown());
                 let fallback = Fallback::new(device, short, why);
-                return Arc::new(Slot::new(device, Progress::Cpu(Some(fallback))));
+                return Arc::new(Slot::new(
+                    device,
+                    Progress::Cpu(Some(fallback)),
+                    Arc::clone(backend),
+                ));
             }
             None if device.candidates().is_empty() => {
-                return Arc::new(Slot::new(device, Progress::Cpu(None)));
+                return Arc::new(Slot::new(device, Progress::Cpu(None), Arc::clone(backend)));
             }
-            None => (Arc::new(Slot::new(device, Progress::Loading)), true),
+            None => (
+                Arc::new(Slot::new(device, Progress::Loading, Arc::clone(backend))),
+                true,
+            ),
         };
         slots.insert(device, Arc::downgrade(&slot));
         drop(slots);
@@ -712,14 +1068,8 @@ impl Process {
             let started = std::thread::Builder::new()
                 .name("detect-engine".into())
                 .spawn(move || {
-                    let model = &process.model;
-                    loading.load(
-                        &process.bytes,
-                        &process.options,
-                        &model.plan,
-                        model.size,
-                        model.layout,
-                    );
+                    let model = Reference::of(&process.model);
+                    loading.load(&process.bytes, &process.options, &model);
                 });
             if let Err(error) = started {
                 *slot.progress() = Progress::Cpu(Some(failed(device, error)));
@@ -825,6 +1175,17 @@ impl Model {
         classes: ClassList,
         options: &EngineOptions,
     ) -> anyhow::Result<Self> {
+        Self::load_on(bytes, name, classes, options, crate::engine::system())
+    }
+
+    /// [`Model::load_with`], starting devices through `backend`.
+    fn load_on(
+        bytes: &[u8],
+        name: String,
+        classes: ClassList,
+        options: &EngineOptions,
+        backend: Arc<dyn Backend>,
+    ) -> anyhow::Result<Self> {
         let model = optimized(bytes)?;
         let shape = model
             .input_fact(0)?
@@ -845,16 +1206,17 @@ impl Model {
             .and_then(|shape| Layout::of(shape, anchors(size), classes.len()))
             .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
         let plan = runnable(model, options.threads)?;
-        let slot = Slot::new(options.device, Progress::Loading);
-        slot.load(bytes, options, &plan, size, layout);
-        Ok(Self {
+        let slot = Arc::new(Slot::new(options.device, Progress::Loading, backend));
+        let model = Self {
             plan,
-            slot: Arc::new(slot),
+            slot,
             size,
             layout,
             name,
             classes: Arc::new(classes),
-        })
+        };
+        model.slot.load(bytes, options, &Reference::of(&model));
+        Ok(model)
     }
 
     /// What runs the model now.
@@ -1117,8 +1479,8 @@ fn check_agrees(
     plan: &Plan,
     size: usize,
     layout: Layout,
-    runner: OrtRunner,
-) -> Result<OrtRunner, Fallback> {
+    runner: Box<dyn Runner>,
+) -> Result<Box<dyn Runner>, Fallback> {
     let device = runner.device();
     let (mut input, _) = letterbox(&test_picture(64, 48), 64, 48, size);
     if layout != Layout::Yolox {
@@ -1427,7 +1789,11 @@ pub(crate) mod tests {
         let plan = Arc::clone(&shared().unwrap().plan);
         Model {
             plan,
-            slot: Arc::new(Slot::new(Device::Cpu, Progress::Cpu(None))),
+            slot: Arc::new(Slot::new(
+                Device::Cpu,
+                Progress::Cpu(None),
+                crate::engine::system(),
+            )),
             size: 64,
             layout,
             name: "T".into(),
@@ -1685,11 +2051,8 @@ pub(crate) mod tests {
 
     /// Put `model` on `runner`.
     #[cfg(feature = "onnxruntime")]
-    fn accelerated(model: &Model, runner: OrtRunner) -> Arc<Accelerator> {
-        let accelerator = Arc::new(Accelerator {
-            runner,
-            failures: AtomicU32::new(0),
-        });
+    fn accelerated(model: &Model, runner: crate::engine::OrtRunner) -> Arc<Accelerator> {
+        let accelerator = Accelerator::new(Box::new(runner));
         *model.slot.progress() = Progress::Ready(Arc::clone(&accelerator));
         accelerator
     }
@@ -1828,9 +2191,9 @@ pub(crate) mod tests {
         }
         let (width, height, rgb) = &pictures[0];
         let on_tract = model.detect(rgb, *width, *height, 0.01).unwrap();
-        let runner = check_agrees(&model.plan, model.size, model.layout, runner)
+        let runner = check_agrees(&model.plan, model.size, model.layout, Box::new(runner))
             .expect("ONNX Runtime agrees with tract");
-        accelerated(&model, runner);
+        *model.slot.progress() = Progress::Ready(Accelerator::new(runner));
         assert_eq!(model.engine().device, Device::Cpu);
         assert!(model.runtime_library().is_some(), "ONNX Runtime ran it");
         let on_ort = model.detect(rgb, *width, *height, 0.01).unwrap();
@@ -1885,5 +2248,680 @@ pub(crate) mod tests {
             .detect_classes(&grey, 640, 360, &vec![None; 80])
             .unwrap()
             .is_empty());
+    }
+
+    /// Automatic TensorRT, with stand-ins for ONNX Runtime, the GPU and
+    /// TensorRT: no GPU needed.
+    mod automatic_tensorrt {
+        use super::*;
+        use crate::engine::Runner;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        /// A device that runs the model on tract (`wrong`: answers off by
+        /// one), counting its pictures.
+        struct Stand {
+            device: Device,
+            plan: Plan,
+            wrong: bool,
+            runs: Arc<AtomicUsize>,
+        }
+
+        impl Runner for Stand {
+            fn device(&self) -> Device {
+                self.device
+            }
+
+            fn library(&self) -> &str {
+                "stand-in"
+            }
+
+            fn run_output(
+                &self,
+                input: &[f32],
+                size: usize,
+                output: crate::engine::Output<'_>,
+            ) -> anyhow::Result<()> {
+                self.runs.fetch_add(1, Ordering::AcqRel);
+                let copy = |shape: &[usize], data: &[f32]| Ok((shape.to_vec(), data.to_vec()));
+                let (shape, mut data) = run_tract(&self.plan, size, input.to_vec(), &copy)?;
+                if self.wrong {
+                    data.iter_mut().for_each(|value| *value += 1.0);
+                }
+                output(&shape, &data)
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Outcome {
+            Works,
+            Fails,
+            /// Loads, but its answers are not tract's.
+            Wrong,
+            Panics,
+        }
+
+        /// What the machine has, and what was asked of it.
+        struct Machine {
+            plan: Plan,
+            cuda: bool,
+            /// The engine kept from before (FP16 or not), until forgotten.
+            cached: Arc<Mutex<Option<bool>>>,
+            /// The GPUs answer only to a patient caller (not within
+            /// [`crate::engine::GPUS_AT_START`]).
+            slow_gpus: bool,
+            load: Outcome,
+            available: bool,
+            /// How the FP16 build goes, and the full-precision one.
+            fp16: Outcome,
+            fp32: Outcome,
+            /// Tells when a build began, then holds it until told.
+            began: Mutex<Option<mpsc::Sender<()>>>,
+            hold: Mutex<Option<mpsc::Receiver<()>>>,
+            calls: Arc<Mutex<Vec<&'static str>>>,
+            cuda_runs: Arc<AtomicUsize>,
+            tensorrt_runs: Arc<AtomicUsize>,
+        }
+
+        impl Machine {
+            fn new() -> Self {
+                Self {
+                    plan: Arc::clone(&shared().unwrap().plan),
+                    cuda: true,
+                    cached: Arc::default(),
+                    slow_gpus: false,
+                    load: Outcome::Works,
+                    available: true,
+                    fp16: Outcome::Works,
+                    fp32: Outcome::Works,
+                    began: Mutex::new(None),
+                    hold: Mutex::new(None),
+                    calls: Arc::default(),
+                    cuda_runs: Arc::default(),
+                    tensorrt_runs: Arc::default(),
+                }
+            }
+
+            fn kept(fp16: bool) -> Self {
+                Self {
+                    cached: Arc::new(Mutex::new(Some(fp16))),
+                    ..Self::new()
+                }
+            }
+
+            /// Builds wait for the returned sender; the receiver hears when
+            /// one began.
+            fn held(self) -> (Self, mpsc::Sender<()>, mpsc::Receiver<()>) {
+                let (release, hold) = mpsc::channel();
+                let (began, beginning) = mpsc::channel();
+                *self.hold.lock().unwrap() = Some(hold);
+                *self.began.lock().unwrap() = Some(began);
+                (self, release, beginning)
+            }
+
+            fn called(&self, what: &'static str) {
+                self.calls.lock().unwrap().push(what);
+            }
+
+            fn calls(&self) -> Vec<&'static str> {
+                self.calls.lock().unwrap().clone()
+            }
+
+            fn cached(&self) -> Option<bool> {
+                *self.cached.lock().unwrap()
+            }
+
+            /// TensorRT may only be built, or loaded patiently, in the
+            /// background.
+            fn in_background(&self) {
+                if std::thread::current().name() != Some("detect-tensorrt") {
+                    self.called("on the startup path!");
+                }
+            }
+
+            fn stand(&self, device: Device, wrong: bool) -> Box<dyn Runner> {
+                let runs = match device {
+                    Device::TensorRt => &self.tensorrt_runs,
+                    _ => &self.cuda_runs,
+                };
+                Box::new(Stand {
+                    device,
+                    plan: Arc::clone(&self.plan),
+                    wrong,
+                    runs: Arc::clone(runs),
+                })
+            }
+
+            fn tensorrt(&self, outcome: Outcome) -> Result<Box<dyn Runner>, Fallback> {
+                match outcome {
+                    Outcome::Works => Ok(self.stand(Device::TensorRt, false)),
+                    Outcome::Wrong => Ok(self.stand(Device::TensorRt, true)),
+                    Outcome::Fails => Err(failed(Device::TensorRt, "no engine")),
+                    Outcome::Panics => panic!("TensorRT fell over"),
+                }
+            }
+        }
+
+        impl Backend for Machine {
+            fn accelerate(
+                &self,
+                _: &[u8],
+                options: &EngineOptions,
+            ) -> Result<Option<Box<dyn Runner>>, Fallback> {
+                self.called("accelerate");
+                match options.device {
+                    Device::Auto => Ok(self.cuda.then(|| self.stand(Device::Cuda, false))),
+                    Device::Cpu => Ok(None),
+                    other => Ok(Some(self.stand(other, false))),
+                }
+            }
+
+            fn tensorrt_cached(
+                &self,
+                _: &[u8],
+                options: &EngineOptions,
+                wait: Duration,
+            ) -> Option<bool> {
+                assert_eq!(options.device, Device::Auto, "only for Automatic");
+                if wait > crate::engine::GPUS_AT_START {
+                    self.in_background();
+                    self.called("cached, patiently");
+                } else {
+                    self.called("cached");
+                    if self.slow_gpus {
+                        return None;
+                    }
+                }
+                self.cached()
+            }
+
+            fn load_tensorrt(
+                &self,
+                _: &[u8],
+                _: &EngineOptions,
+                fp16: bool,
+            ) -> Result<Box<dyn Runner>, Fallback> {
+                assert_eq!(Some(fp16), self.cached());
+                self.called("load");
+                self.tensorrt(self.load)
+            }
+
+            fn tensorrt_available(&self, _: &EngineOptions) -> Result<(), String> {
+                self.called("available");
+                if self.available {
+                    Ok(())
+                } else {
+                    Err("no TensorRT here".into())
+                }
+            }
+
+            fn build_tensorrt(
+                &self,
+                _: &[u8],
+                _: &EngineOptions,
+                fp16: bool,
+            ) -> Result<crate::engine::Built, Fallback> {
+                self.in_background();
+                self.called(if fp16 { "build fp16" } else { "build fp32" });
+                if let Some(began) = self.began.lock().unwrap().take() {
+                    let _ = began.send(());
+                }
+                let hold = self.hold.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    let _ = hold.recv_timeout(Duration::from_secs(30));
+                }
+                let runner = self.tensorrt(if fp16 { self.fp16 } else { self.fp32 })?;
+                let (calls, cached) = (Arc::clone(&self.calls), Arc::clone(&self.cached));
+                Ok(crate::engine::Built {
+                    runner,
+                    settle: Box::new(move |agreed| {
+                        if agreed {
+                            calls.lock().unwrap().push("keep");
+                            *cached.lock().unwrap() = Some(fp16);
+                        } else {
+                            calls.lock().unwrap().push("discard");
+                        }
+                    }),
+                })
+            }
+
+            fn forget_tensorrt(&self, _: &[u8], _: &EngineOptions) {
+                self.called("forget");
+                *self.cached.lock().unwrap() = None;
+            }
+        }
+        fn automatic() -> EngineOptions {
+            EngineOptions {
+                device: Device::Auto,
+                ..EngineOptions::default()
+            }
+        }
+
+        fn model_on(machine: &Arc<Machine>, options: &EngineOptions) -> Model {
+            let backend: Arc<dyn Backend> = Arc::clone(machine) as Arc<dyn Backend>;
+            Model::load_on(
+                BUILT_IN,
+                "m".into(),
+                ClassList::built_in().unwrap(),
+                options,
+                backend,
+            )
+            .unwrap()
+        }
+
+        /// Wait for the background work of `slot`, if any: it must end.
+        fn finished(slot: &Slot) {
+            let Some(handle) = locked(&slot.warming).take() else {
+                return;
+            };
+            ends(handle);
+        }
+
+        fn ends(handle: std::thread::JoinHandle<()>) {
+            let (done, ended) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(handle.join().is_ok());
+            });
+            assert_eq!(
+                ended.recv_timeout(Duration::from_secs(60)),
+                Ok(true),
+                "the background work ends, without a panic"
+            );
+        }
+
+        fn detects(model: &Model) {
+            let grey = vec![128u8; 64 * 36 * 3];
+            assert!(model.detect(&grey, 64, 36, 0.5).is_ok());
+        }
+
+        /// A detection runs on TensorRT, not CUDA.
+        fn detects_on_tensorrt(machine: &Machine, model: &Model) {
+            let (cuda, tensorrt) = (
+                machine.cuda_runs.load(Ordering::Acquire),
+                machine.tensorrt_runs.load(Ordering::Acquire),
+            );
+            detects(model);
+            assert_eq!(machine.tensorrt_runs.load(Ordering::Acquire), tensorrt + 1);
+            assert_eq!(
+                machine.cuda_runs.load(Ordering::Acquire),
+                cuda,
+                "CUDA let go"
+            );
+        }
+
+        #[test]
+        fn a_kept_engine_loads_tensorrt_at_once_and_builds_nothing() {
+            let machine = Arc::new(Machine::kept(true));
+            let model = model_on(&machine, &automatic());
+            assert_eq!(model.engine().device, Device::TensorRt);
+            assert_eq!(model.engine().starting, None);
+            assert!(locked(&model.slot.warming).is_none(), "no background build");
+            assert_eq!(machine.calls(), ["cached", "load"]);
+            detects_on_tensorrt(&machine, &model);
+        }
+
+        #[test]
+        fn cuda_detects_at_once_then_tensorrt_once_it_is_built_and_agrees() {
+            let (machine, release, began) = Machine::new().held();
+            let machine = Arc::new(machine);
+            let model = model_on(&machine, &automatic());
+            // Loaded without waiting for the build.
+            assert_eq!(model.engine().device, Device::Cuda);
+            assert_eq!(model.engine().words(None), "CUDA detection");
+            began.recv_timeout(Duration::from_secs(30)).unwrap();
+            let cuda = machine.cuda_runs.load(Ordering::Acquire);
+            detects(&model);
+            assert_eq!(
+                machine.cuda_runs.load(Ordering::Acquire),
+                cuda + 1,
+                "on CUDA meanwhile"
+            );
+            assert_eq!(machine.tensorrt_runs.load(Ordering::Acquire), 0);
+            release.send(()).unwrap();
+            finished(&model.slot);
+            assert_eq!(model.engine().device, Device::TensorRt);
+            assert_eq!(model.engine().fallback, None);
+            assert_eq!(
+                machine.calls(),
+                [
+                    "cached",
+                    "accelerate",
+                    "available",
+                    "cached, patiently",
+                    "build fp16",
+                    "keep"
+                ]
+            );
+            assert_eq!(machine.cached(), Some(true), "kept for the next start");
+            detects_on_tensorrt(&machine, &model);
+        }
+
+        #[test]
+        fn a_kept_engine_that_fails_is_readied_again_in_the_background_at_once() {
+            let cases = [
+                ("does not load", true, Outcome::Fails, &["build fp16"][..]),
+                ("stops", true, Outcome::Panics, &["build fp16"]),
+                // Full precision is all that is left to try.
+                ("FP16 disagrees", true, Outcome::Wrong, &["build fp32"]),
+                ("FP32 disagrees", false, Outcome::Wrong, &["build fp16"]),
+            ];
+            for (case, fp16, load, built) in cases {
+                let (machine, release, began) = Machine {
+                    load,
+                    ..Machine::kept(fp16)
+                }
+                .held();
+                let machine = Arc::new(machine);
+                let model = model_on(&machine, &automatic());
+                // On CUDA at once: nothing built or waited for on the way.
+                assert_eq!(model.engine().device, Device::Cuda, "{case}");
+                assert_eq!(model.engine().fallback, None, "{case}");
+                began.recv_timeout(Duration::from_secs(30)).unwrap();
+                detects(&model);
+                release.send(()).unwrap();
+                finished(&model.slot);
+                assert_eq!(model.engine().device, Device::TensorRt, "{case}");
+                let mut expected = vec!["cached", "load", "forget", "accelerate"];
+                if load == Outcome::Panics {
+                    // Caught on the way: forgotten after.
+                    expected.swap(2, 3);
+                }
+                expected.extend(["available", "cached, patiently"]);
+                expected.extend(built);
+                expected.push("keep");
+                assert_eq!(machine.calls(), expected, "{case}");
+                detects_on_tensorrt(&machine, &model);
+            }
+        }
+
+        #[test]
+        fn fp16_that_disagrees_or_fails_is_built_again_in_full_precision() {
+            for fp16 in [Outcome::Wrong, Outcome::Fails, Outcome::Panics] {
+                let machine = Arc::new(Machine {
+                    fp16,
+                    ..Machine::new()
+                });
+                let model = model_on(&machine, &automatic());
+                finished(&model.slot);
+                assert_eq!(model.engine().device, Device::TensorRt, "{fp16:?}");
+                let mut expected = vec![
+                    "cached",
+                    "accelerate",
+                    "available",
+                    "cached, patiently",
+                    "build fp16",
+                ];
+                if fp16 == Outcome::Wrong {
+                    expected.push("discard");
+                }
+                expected.extend(["build fp32", "keep"]);
+                assert_eq!(machine.calls(), expected, "{fp16:?}");
+                assert_eq!(machine.cached(), Some(false), "FP32 is kept: {fp16:?}");
+                detects_on_tensorrt(&machine, &model);
+            }
+        }
+
+        #[test]
+        fn a_kept_engine_the_gpus_did_not_confirm_in_time_is_loaded_in_the_background() {
+            let machine = Arc::new(Machine {
+                slow_gpus: true,
+                ..Machine::kept(true)
+            });
+            let model = model_on(&machine, &automatic());
+            assert_eq!(model.engine().device, Device::Cuda, "not waited for");
+            finished(&model.slot);
+            assert_eq!(model.engine().device, Device::TensorRt);
+            assert_eq!(
+                machine.calls(),
+                [
+                    "cached",
+                    "accelerate",
+                    "available",
+                    "cached, patiently",
+                    "load"
+                ],
+                "loaded, not built"
+            );
+            detects_on_tensorrt(&machine, &model);
+        }
+
+        #[test]
+        fn without_tensorrt_or_when_it_fails_detection_stays_on_cuda() {
+            let cases = [
+                (
+                    "unavailable",
+                    Machine {
+                        available: false,
+                        ..Machine::new()
+                    },
+                ),
+                (
+                    "builds fail",
+                    Machine {
+                        fp16: Outcome::Fails,
+                        fp32: Outcome::Fails,
+                        ..Machine::new()
+                    },
+                ),
+                (
+                    "builds disagree",
+                    Machine {
+                        fp16: Outcome::Wrong,
+                        fp32: Outcome::Wrong,
+                        ..Machine::new()
+                    },
+                ),
+                (
+                    "builds panic",
+                    Machine {
+                        fp16: Outcome::Panics,
+                        fp32: Outcome::Panics,
+                        ..Machine::new()
+                    },
+                ),
+                (
+                    "kept fails, then unavailable",
+                    Machine {
+                        load: Outcome::Fails,
+                        available: false,
+                        ..Machine::kept(true)
+                    },
+                ),
+                (
+                    "kept FP16 disagrees, then so does FP32",
+                    Machine {
+                        load: Outcome::Wrong,
+                        fp32: Outcome::Wrong,
+                        ..Machine::kept(true)
+                    },
+                ),
+                (
+                    "kept panics, then builds fail",
+                    Machine {
+                        load: Outcome::Panics,
+                        fp16: Outcome::Fails,
+                        fp32: Outcome::Fails,
+                        ..Machine::kept(true)
+                    },
+                ),
+            ];
+            for (case, machine) in cases {
+                let machine = Arc::new(machine);
+                let model = model_on(&machine, &automatic());
+                finished(&model.slot);
+                let engine = model.engine();
+                assert_eq!(engine.device, Device::Cuda, "{case}");
+                assert_eq!((engine.starting, engine.fallback), (None, None), "{case}");
+                detects(&model);
+                let calls = machine.calls();
+                assert!(!calls.contains(&"keep"), "{case}: {calls:?}");
+                assert_eq!(machine.cached(), None, "nothing kept: {case}");
+                assert!(
+                    !calls.contains(&"on the startup path!"),
+                    "{case}: {calls:?}"
+                );
+                if case == "builds disagree" {
+                    let tried: Vec<_> = calls.iter().filter(|c| c.starts_with("build")).collect();
+                    assert_eq!(tried, [&"build fp16", &"build fp32"], "{case}");
+                    assert_eq!(calls.iter().filter(|c| **c == "discard").count(), 2);
+                }
+            }
+        }
+
+        #[test]
+        fn without_cuda_automatic_is_the_cpu_and_readies_nothing() {
+            let machine = Arc::new(Machine {
+                cuda: false,
+                ..Machine::new()
+            });
+            let model = model_on(&machine, &automatic());
+            assert_eq!(model.engine().device, Device::Cpu);
+            assert!(locked(&model.slot.warming).is_none());
+            assert_eq!(machine.calls(), ["cached", "accelerate"]);
+        }
+
+        #[test]
+        fn devices_asked_for_are_left_as_they_are() {
+            for device in [Device::Cuda, Device::TensorRt, Device::Cpu] {
+                let machine = Arc::new(Machine::kept(true));
+                let options = EngineOptions {
+                    device,
+                    ..EngineOptions::default()
+                };
+                let model = model_on(&machine, &options);
+                assert_eq!(model.engine().device, device);
+                assert!(locked(&model.slot.warming).is_none(), "{device:?}");
+                assert_eq!(machine.calls(), ["accelerate"], "{device:?}");
+            }
+        }
+
+        #[test]
+        fn a_model_dropped_while_tensorrt_builds_is_left_alone() {
+            let (machine, release, began) = Machine::new().held();
+            let machine = Arc::new(machine);
+            let model = model_on(&machine, &automatic());
+            began.recv_timeout(Duration::from_secs(30)).unwrap();
+            let handle = locked(&model.slot.warming).take().unwrap();
+            let slot = Arc::downgrade(&model.slot);
+            drop(model);
+            assert!(
+                slot.upgrade().is_none(),
+                "nothing holds the model for the build"
+            );
+            release.send(()).unwrap();
+            ends(handle);
+            assert!(slot.upgrade().is_none());
+            // Its engine was not judged: the check could not run.
+            let calls = machine.calls();
+            assert!(
+                !calls.contains(&"discard") && !calls.contains(&"keep"),
+                "{calls:?}"
+            );
+        }
+
+        #[test]
+        fn a_cuda_picture_that_fails_after_the_move_does_not_undo_it() {
+            let (machine, release, began) = Machine::new().held();
+            let machine = Arc::new(machine);
+            let model = model_on(&machine, &automatic());
+            began.recv_timeout(Duration::from_secs(30)).unwrap();
+            // A picture that took CUDA before the move, and fails after.
+            let cuda = model.slot.accelerator().unwrap();
+            release.send(()).unwrap();
+            finished(&model.slot);
+            assert_eq!(model.engine().device, Device::TensorRt);
+            for _ in 0..GIVE_UP_AFTER {
+                model
+                    .slot
+                    .failed_picture(&cuda, &anyhow::anyhow!("CUDA failed late"));
+            }
+            assert_eq!(model.engine().device, Device::TensorRt);
+            assert_eq!(model.engine().fallback, None);
+        }
+
+        #[test]
+        fn cuda_that_gave_up_before_the_move_is_not_replaced() {
+            let (machine, release, began) = Machine::new().held();
+            let machine = Arc::new(machine);
+            let model = model_on(&machine, &automatic());
+            began.recv_timeout(Duration::from_secs(30)).unwrap();
+            let cuda = model.slot.accelerator().unwrap();
+            for _ in 0..GIVE_UP_AFTER {
+                model
+                    .slot
+                    .failed_picture(&cuda, &anyhow::anyhow!("CUDA failed"));
+            }
+            drop(cuda);
+            release.send(()).unwrap();
+            finished(&model.slot);
+            let engine = model.engine();
+            assert_eq!(engine.device, Device::Cpu);
+            assert!(engine.fallback.is_some(), "still says why");
+        }
+
+        #[test]
+        fn a_slot_tried_again_or_failed_over_meanwhile_is_not_moved() {
+            for case in ["tried again", "failed over", "same device, new session"] {
+                let (machine, release, began) = Machine::new().held();
+                let machine = Arc::new(machine);
+                let model = model_on(&machine, &automatic());
+                began.recv_timeout(Duration::from_secs(30)).unwrap();
+                let now = match case {
+                    "failed over" => Progress::Cpu(Some(failed(Device::Cuda, "3 pictures"))),
+                    "tried again" => Progress::Loading,
+                    _ => Progress::Ready(Accelerator::new(machine.stand(Device::Cuda, false))),
+                };
+                let replacement = match &now {
+                    Progress::Ready(accelerator) => Some(Arc::clone(accelerator)),
+                    _ => None,
+                };
+                *model.slot.progress() = now;
+                release.send(()).unwrap();
+                finished(&model.slot);
+                match (&*model.slot.progress(), replacement) {
+                    (Progress::Ready(current), Some(replacement)) => {
+                        assert!(Arc::ptr_eq(current, &replacement), "{case}");
+                    }
+                    (Progress::Cpu(Some(_)), None) => assert_eq!(case, "failed over"),
+                    (Progress::Loading, None) => assert_eq!(case, "tried again"),
+                    _ => panic!("{case}: moved to TensorRT"),
+                }
+                assert_ne!(model.engine().device, Device::TensorRt, "{case}");
+            }
+        }
+
+        #[test]
+        fn a_camera_that_chose_cuda_keeps_its_own_beside_automatic() {
+            let (machine, release, _began) = Machine::new().held();
+            let machine = Arc::new(machine);
+            let options = automatic();
+            let model = model_on(&machine, &options);
+            let process = Arc::new(Process::new(
+                Arc::new(model),
+                Cow::Borrowed(BUILT_IN),
+                options,
+            ));
+            let automatic = process.model_for(Device::Auto, 0, false).unwrap();
+            assert!(Arc::ptr_eq(&automatic.slot, &process.model.slot));
+            let cuda = process.model_for(Device::Cuda, 0, false).unwrap();
+            assert!(!Arc::ptr_eq(&cuda.slot, &process.model.slot));
+            release.send(()).unwrap();
+            finished(&process.model.slot);
+            assert_eq!(automatic.engine().device, Device::TensorRt);
+            // A build without ONNX Runtime does not offer CUDA at all.
+            let chosen = if Device::Cuda.offered() {
+                Device::Cuda
+            } else {
+                Device::Cpu
+            };
+            for _ in 0..500 {
+                if cuda.engine().device == chosen {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(cuda.engine().device, chosen, "as chosen");
+        }
     }
 }
