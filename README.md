@@ -278,7 +278,7 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 
 | Setting | Default | What it does |
 |---|---|---|
-| What to detect | Person, Car | Which of the model's classes to look for. Per class: **Confidence** (10–95%, starting at 50%: a single sighting below it is ignored), **Alert** (on for Person and Car: its events are alerts; off: detections, recorded and listed but never sending alerts) and, under **Fine-tune**, **Confirmed at** (70%: see below), smallest and largest box (% of the picture) and narrowest and widest box (width ÷ height). NeuroWatch versions that do not know this layout show the alerts as a list of their own, **Alerts for** |
+| What to detect | Person, Car | Which of the model's classes to look for. Per class: **Confidence** (10–95%, starting at 50%: a single sighting below it is ignored), **Alert** (on for Person and Car: its events are alerts; off: detections, recorded and listed but never sending alerts) and, under **Fine-tune**, **Confirmed at** (*Automatic*: it follows Confidence, 70% at 50% or more, 42% at 30%, 28% at 20%; see below), smallest and largest box (% of the picture) and narrowest and widest box (width ÷ height). NeuroWatch versions that do not know this layout show the alerts as a list of their own, **Alerts for** |
 | Minimum duration | 1 s | An object counting for less is not reported |
 | Ends after | 10 s | An object's event ends once it has not counted this long |
 | Stationary after | 10 s | An object that has not moved this long no longer starts or keeps an event (0: never) |
@@ -314,7 +314,7 @@ watched area over the driveway and an ignored area over a parking spot, choosing
 decides on each:
 
 1. **Confirmed:** the middle of its recent scores (missing scores count as zero until there are
-   three) has reached its class's *Confirmed at* (or the area's own). One lucky sighting does not start an event,
+   three) has reached its class's *Confirmed at* (or the area's own; *Automatic* follows the confidence, so lowering one is enough). One lucky sighting does not start an event,
    and one weak sighting does not end one.
 2. **In a watched area:** it has stood in the area for the area's *pictures in a row*, for its
    *time in the area*, at least at its *minimum speed*, the area applies to its class, and

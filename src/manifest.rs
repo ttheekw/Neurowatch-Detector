@@ -200,10 +200,10 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                             "x-nw-defaults": starts
                         },
                         "confirm": {
-                            "type": "integer", "minimum": 10, "maximum": 99,
-                            "default": crate::settings::DEFAULT_CONFIRM,
+                            "type": "integer", "minimum": 0, "maximum": CONFIRM_RANGE.end(),
+                            "default": 0, "x-nw-zero": "Automatic",
                             "title": "Confirmed at (%)", "x-nw-advanced": true,
-                            "description": "How sure it must be over several sightings before an event starts, so one lucky sighting cannot start one. Raise it if you get false events."
+                            "description": "How sure it must be over several sightings before an event starts, so one lucky sighting cannot start one. Automatic (0) follows Confidence: 70 at 50 or more, 42 at 30, 28 at 20. Or set 10 to 99 yourself; raise it if you get false events."
                         },
                         "min_size": {
                             "type": "number", "minimum": 0, "maximum": 100, "default": 0,
@@ -382,7 +382,8 @@ mod tests {
                 "{key}"
             );
         }
-        assert_eq!(per_class["confirm"]["default"], 70);
+        assert_eq!(per_class["confirm"]["default"], 0);
+        assert_eq!(per_class["confirm"]["x-nw-zero"], "Automatic");
         let per_area = &props["zones"]["items"]["properties"];
         assert!(per_area["classes"].get("x-nw-zone-kinds").is_none());
         assert_eq!(per_area["classes"]["default"], json!([]));
@@ -430,7 +431,7 @@ mod tests {
         assert_eq!(props["stationary_after_sec"]["default"], 10);
         // The form's defaults are what a binding gets when it leaves them out.
         let settings = crate::settings::validate(&serde_json::json!({}), &classes).unwrap();
-        assert_eq!(settings.classes[0].confirm, 70);
+        assert_eq!(settings.classes[0].confirm_at(), 70);
         assert_eq!(settings.alert_classes, ["person", "car"]);
     }
 

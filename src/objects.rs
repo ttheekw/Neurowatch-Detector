@@ -23,7 +23,7 @@
 //!
 //! Pure: detections and times in, objects and the counting ones out.
 use crate::detector::Detection;
-use crate::settings::{DetectSettings, Zone};
+use crate::settings::{ClassChoice, DetectSettings, Zone};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -270,7 +270,7 @@ impl Object {
     /// Apply the settings' rules to this picture's sighting.
     fn judge(&mut self, settings: &DetectSettings, watched: &[&Zone], now_ms: i64) {
         let choice = settings.class(&self.kind);
-        let confirm = choice.map_or(crate::settings::DEFAULT_CONFIRM, |choice| choice.confirm);
+        let confirm = choice.map_or(crate::settings::DEFAULT_CONFIRM, ClassChoice::confirm_at);
         let typical = median(&self.scores);
         self.confirmed |= typical >= f32::from(confirm) / 100.0;
         self.stationary = settings.stationary_after_sec > 0.0

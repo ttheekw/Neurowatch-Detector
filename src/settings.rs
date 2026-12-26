@@ -100,12 +100,15 @@ impl Zone {
     }
 
     /// Where an object is confirmed in this area (percent): its own, or the
-    /// camera's.
+    /// camera's; while that is automatic it follows this area's confidence.
     pub fn confirm(&self, choice: &ClassChoice) -> u8 {
         self.limit(&choice.id)
             .map(|limit| limit.confirm)
             .filter(|own| *own > 0)
-            .unwrap_or(choice.confirm)
+            .unwrap_or_else(|| match choice.confirm {
+                0 => confirm_for(self.confidence(choice)),
+                own => own,
+            })
     }
 
     /// Even-odd test of a normalised point.
@@ -146,8 +149,9 @@ pub struct ClassChoice {
     /// A sighting scored below this (percent) is ignored.
     pub confidence: u8,
     /// An object counts once the median of its recent scores (padded to three
-    /// with zeros) reaches this, in percent.
-    #[serde(default = "default_confirm")]
+    /// with zeros) reaches this, in percent; 0: it follows `confidence`
+    /// ([`ClassChoice::confirm_at`]).
+    #[serde(default)]
     pub confirm: u8,
     /// Its box's size, in percent of the picture: smaller or larger is ignored.
     #[serde(default)]
@@ -161,13 +165,18 @@ pub struct ClassChoice {
     pub max_ratio: f32,
 }
 
-/// Where `confirm` starts.
+/// The most an automatic `confirm` asks for: what the default confidence gets.
 pub const DEFAULT_CONFIRM: u8 = 70;
 pub const CONFIRM_RANGE: std::ops::RangeInclusive<u8> = 10..=99;
 pub const MAX_RATIO: f32 = 20.0;
 
-fn default_confirm() -> u8 {
-    DEFAULT_CONFIRM
+/// The automatic `confirm` of a confidence: 70 at the default 50 and above it,
+/// and lower along with a lower confidence (30 gives 42, 20 gives 28). A fixed
+/// 70 made a lowered confidence useless: weak sightings were let in and never
+/// became an event.
+pub fn confirm_for(confidence: u8) -> u8 {
+    let at = u16::from(confidence) * u16::from(DEFAULT_CONFIRM) / u16::from(DEFAULT_CONFIDENCE);
+    at.min(u16::from(DEFAULT_CONFIRM)) as u8
 }
 
 fn default_max_size() -> f32 {
@@ -184,11 +193,19 @@ impl ClassChoice {
         Self {
             id: id.into(),
             confidence,
-            confirm: DEFAULT_CONFIRM,
+            confirm: 0,
             min_size: 0.0,
             max_size: default_max_size(),
             min_ratio: 0.0,
             max_ratio: MAX_RATIO,
+        }
+    }
+
+    /// Where it is confirmed (percent): as set, or following its confidence.
+    pub fn confirm_at(&self) -> u8 {
+        match self.confirm {
+            0 => confirm_for(self.confidence),
+            own => own,
         }
     }
 
@@ -476,7 +493,7 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
             choice.min_ratio,
             choice.max_ratio,
         ];
-        if !CONFIRM_RANGE.contains(&choice.confirm)
+        if (choice.confirm != 0 && !CONFIRM_RANGE.contains(&choice.confirm))
             || numbers.iter().any(|n| !n.is_finite())
             || !(0.0..=100.0).contains(&choice.min_size)
             || !(0.0..=100.0).contains(&choice.max_size)
@@ -486,7 +503,7 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
             || choice.min_ratio > choice.max_ratio
         {
             return Err(format!(
-                "{}: confirmed at 10–99%, size 0–100% and width ÷ height 0–20, each minimum at most its maximum",
+                "{}: confirmed at 10–99% (or 0 for automatic), size 0–100% and width ÷ height 0–20, each minimum at most its maximum",
                 choice.id
             ));
         }
@@ -791,6 +808,30 @@ mod tests {
             validate(&serde_json::to_value(&settings).unwrap(), &list).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn a_lower_confidence_brings_where_it_is_confirmed_down_with_it() {
+        for (confidence, at) in [(95, 70), (50, 70), (40, 56), (30, 42), (20, 28), (10, 14)] {
+            assert_eq!(ClassChoice::new("car", confidence).confirm_at(), at);
+        }
+        let list = classes();
+        let read = |confirm: u8| {
+            validate(
+                &json!({"classes": [{"id": "car", "confidence": 50, "confirm": confirm}],
+                        "zones": [{"id": "z", "points": [[0, 0], [1, 0], [1, 1]],
+                                   "size_limits": [{"id": "car", "confidence": 20}]}]}),
+                &list,
+            )
+        };
+        // An area's own confidence counts there; a value set by hand stays.
+        let auto = read(0).unwrap();
+        assert_eq!(auto.classes[0].confirm_at(), 70);
+        assert_eq!(auto.zones[0].confirm(&auto.classes[0]), 28);
+        let own = read(80).unwrap();
+        assert_eq!(own.classes[0].confirm_at(), 80);
+        assert_eq!(own.zones[0].confirm(&own.classes[0]), 80);
+        assert!(read(5).is_err());
     }
 
     #[test]

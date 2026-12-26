@@ -705,3 +705,17 @@ fn an_object_not_seen_for_a_while_is_gone() {
     let again = run(&mut objects, &s, 5000, &[vec![person_at(0.1, 0.9)]]);
     assert!(again[0].is_empty(), "a new object: confirmed afresh");
 }
+
+#[test]
+fn lowering_the_confidence_alone_makes_weak_sightings_count() {
+    // A car at night, 35% sure on every picture.
+    let night: Vec<_> = (0..4)
+        .map(|i| vec![car_at(0.1 + i as f32 * 0.02, 0.35)])
+        .collect();
+    for (confidence, counts) in [(50, false), (30, false), (25, true), (20, true)] {
+        let mut s = settings(vec![]);
+        s.classes = vec![ClassChoice::new("car", confidence)];
+        let seen = run(&mut Objects::new(), &s, 0, &night);
+        assert_eq!(!seen[3].is_empty(), counts, "confidence {confidence}");
+    }
+}
