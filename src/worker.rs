@@ -839,7 +839,7 @@ impl Run {
                 &|name| gstreamer::ElementFactory::find(name).is_some(),
             ) else {
                 self.fail(
-                    "No decoder for this video is installed".to_owned(),
+                    "This computer can't decode this camera's video".to_owned(),
                     Cause::Input,
                 );
                 return;

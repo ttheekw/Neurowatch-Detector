@@ -125,6 +125,33 @@ pub fn environment(
     ]
 }
 
+/// What a release bundle (`root`: its folder, `gstreamer/` beside `bin/`) sets
+/// (Some) and leaves out (None) for this process, so that it runs on its own
+/// GStreamer plugins only; None when `root` is not a bundle. They replace what
+/// the process was started with: a copy pointed at another program's files
+/// would keep them open, and on Windows that program could not be updated.
+pub fn bundled(root: &Path, cache: &Path) -> Option<Vec<(&'static str, Option<OsString>)>> {
+    let sdk = root.join("gstreamer");
+    if !is_sdk(&sdk) {
+        return None;
+    }
+    let plugins = sdk.join("lib").join("gstreamer-1.0").into_os_string();
+    let registry = cache.join("gstreamer-registry.bin").into_os_string();
+    Some(vec![
+        ("GST_PLUGIN_SYSTEM_PATH_1_0", Some(plugins.clone())),
+        ("GST_PLUGIN_PATH_1_0", Some(plugins)),
+        // Read when the names above are not set, and only then.
+        ("GST_PLUGIN_SYSTEM_PATH", None),
+        ("GST_PLUGIN_PATH", None),
+        ("GST_REGISTRY_1_0", Some(registry)),
+        ("GST_REGISTRY", None),
+        // No plugin scanner ships: scan in this process.
+        ("GST_PLUGIN_SCANNER_1_0", None),
+        ("GST_PLUGIN_SCANNER", None),
+        ("GST_REGISTRY_FORK", Some("no".into())),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +291,36 @@ mod tests {
         );
         let alone = environment(Path::new("/c/s"), Path::new("/cache"), None);
         assert_eq!(alone[0].1, "/c/s/lib");
+    }
+
+    #[test]
+    fn a_release_bundle_runs_on_its_own_files_whatever_it_was_started_with() {
+        let root = std::env::temp_dir().join(format!("nw-detect-bundle-{}", std::process::id()));
+        let cache = root.join("cache");
+        assert_eq!(bundled(&root, &cache), None, "not a bundle");
+        let plugins = root.join("gstreamer").join("lib").join("gstreamer-1.0");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let settings = bundled(&root, &cache).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        // Every place GStreamer looks is this bundle's or left out.
+        for name in [
+            "GST_PLUGIN_PATH",
+            "GST_PLUGIN_SYSTEM_PATH",
+            "GST_REGISTRY",
+            "GST_PLUGIN_SCANNER",
+        ] {
+            for name in [name.to_owned(), format!("{name}_1_0")] {
+                let value = &settings.iter().find(|(n, _)| *n == name).expect(&name).1;
+                assert!(
+                    value
+                        .as_deref()
+                        .is_none_or(|value| Path::new(value).starts_with(&root)),
+                    "{name}: {value:?}"
+                );
+            }
+        }
+        let of = |name: &str| settings.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+        assert_eq!(of("GST_PLUGIN_PATH_1_0"), Some(plugins.into_os_string()));
+        assert_eq!(of("GST_REGISTRY_FORK"), Some("no".into()));
     }
 }

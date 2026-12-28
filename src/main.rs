@@ -554,9 +554,8 @@ fn use_release_gstreamer() {
 
 /// A release bundle carries its own GStreamer (`gstreamer/lib/gstreamer-1.0`
 /// beside `bin/`, as NeuroWatch's own packages do): use only its plugins,
-/// with a registry of their own. A variable the environment already sets
-/// wins (NeuroWatch sets them for the copy it runs). Called before any
-/// other thread starts.
+/// with a registry of their own, whatever this copy was started with. Called
+/// before any other thread starts.
 fn use_bundled_gstreamer() {
     let root = std::env::current_exe()
         .and_then(|exe| exe.canonicalize())
@@ -565,10 +564,6 @@ fn use_bundled_gstreamer() {
     let Some(root) = root else {
         return;
     };
-    let plugins = root.join("gstreamer").join("lib").join("gstreamer-1.0");
-    if !plugins.is_dir() {
-        return;
-    }
     let cache = std::env::var_os(if cfg!(windows) {
         "LOCALAPPDATA"
     } else {
@@ -576,28 +571,15 @@ fn use_bundled_gstreamer() {
     })
     .map(PathBuf::from)
     .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-    .unwrap_or_else(std::env::temp_dir);
-    let mut settings = vec![
-        (
-            "GST_PLUGIN_SYSTEM_PATH_1_0",
-            plugins.clone().into_os_string(),
-        ),
-        ("GST_PLUGIN_PATH_1_0", plugins.into_os_string()),
-        (
-            "GST_REGISTRY_1_0",
-            cache
-                .join("nw-detect")
-                .join("gstreamer-registry.bin")
-                .into_os_string(),
-        ),
-    ];
-    // No plugin scanner ships: scan in this process.
-    if std::env::var_os("GST_PLUGIN_SCANNER_1_0").is_none() {
-        settings.push(("GST_REGISTRY_FORK", "no".into()));
-    }
+    .unwrap_or_else(std::env::temp_dir)
+    .join("nw-detect");
+    let Some(settings) = nw_detect::gstreamer_runtime::bundled(&root, &cache) else {
+        return;
+    };
     for (name, value) in settings {
-        if std::env::var_os(name).is_none() {
-            std::env::set_var(name, value);
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
         }
     }
 }
