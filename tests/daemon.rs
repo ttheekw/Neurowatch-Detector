@@ -282,7 +282,8 @@ fn where_the_model_runs_is_changed_in_the_cameras_settings() {
     let mut node = Node::connect();
     let manifest = hello(&mut node);
     let device = &manifest["config_schema"]["properties"]["device"];
-    assert!(device["enum"].as_array().unwrap().contains(&json!("cuda")));
+    // Not offered where it cannot be used, but a saved choice is still taken.
+    assert_eq!(device["enum"], json!(["auto", "cpu"]));
     let config = |device: &str, threads: u8| json!({"decoder": "software", "analysis_fps": 5, "device": device, "threads": threads});
     node.call(
         method::ATTACH,
@@ -302,7 +303,7 @@ fn where_the_model_runs_is_changed_in_the_cameras_settings() {
         })
     };
     let explained = |detail: Option<&str>| {
-        detail.is_some_and(|d| d.contains("ONNX Runtime") || d.contains("CUDA"))
+        detail.is_some_and(|d| d.contains("the processor does it") && !d.contains("ONNX"))
     };
     let seen = analyse(&mut node, 9, ball_units(150), 320, 240, &|seen| {
         said(seen, &explained)

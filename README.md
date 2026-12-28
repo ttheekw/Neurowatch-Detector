@@ -14,8 +14,9 @@ NeuroWatch sends it the cameras' compressed H.264/H.265 video (or pictures the r
 decodes for a screen); the plugin decodes and analyses the video itself, on the CPU, with a small
 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) model (Apache-2.0) built in. There is no
 native AI runtime to install: inference runs on [tract](https://github.com/sonos/tract), a
-pure-Rust ONNX runtime. An NVIDIA GPU or another accelerator can run it instead through an ONNX
-Runtime you install ([Where the model runs](#where-the-model-runs)). Apache-2.0, like NeuroWatch.
+pure-Rust ONNX runtime. On Windows a DirectX 12 graphics card (NVIDIA, AMD or Intel) runs it instead,
+with nothing to install; other accelerators need an ONNX Runtime you set up
+([Where the model runs](#where-the-model-runs)). Apache-2.0, like NeuroWatch.
 
 NeuroWatch's packages don't include this plugin. In NeuroWatch versions with one-click setup, an
 administrator installs it from NeuroWatch's **Plugins** page with one click: see
@@ -423,25 +424,28 @@ then `systemctl --user restart nw-detect`.
 
 | `--device` | Runs on | Needs |
 |---|---|---|
-| `auto` (default) | an accelerator ONNX Runtime can use (CUDA, else DirectML on Windows) when an ONNX Runtime library is found, else the CPU; on CUDA it moves to TensorRT by itself when TensorRT is installed (see below) | nothing: without ONNX Runtime it is the CPU, as before |
+| `auto` (default) | an accelerator ONNX Runtime can use (CUDA, else DirectML on Windows) when an ONNX Runtime library is found, else the CPU; on CUDA it moves to TensorRT by itself when TensorRT is installed (see below) | nothing: on Windows the graphics card is used when it can be, elsewhere it is the CPU unless you set up ONNX Runtime |
 | `cpu` | the CPU, with tract | nothing |
 | `cuda` | NVIDIA GPUs (Linux x86_64/ARM64, Windows) | NVIDIA driver, CUDA 12, cuDNN 9, ONNX Runtime's GPU package |
 | `tensorrt` | NVIDIA GPUs through TensorRT | as `cuda`, plus TensorRT 10; the first start builds an engine for the GPU (minutes), kept under the plugin's state folder |
 | `openvino` | Intel CPUs, GPUs and NPUs (x86_64 Linux and Windows) | an ONNX Runtime built with OpenVINO, and OpenVINO's runtime |
-| `directml` | any DirectX 12 GPU (Windows) | ONNX Runtime's DirectML package |
+| `directml` | any DirectX 12 GPU (Windows) | nothing: the Windows packages include ONNX Runtime for it, which uses Windows' own DirectML |
 
-`--help` lists only the choices the build offers on that platform. Nothing beyond the CPU is
-bundled: ONNX Runtime (1.18 or newer) is loaded when a device first needs it, from `--onnxruntime PATH`,
+`--help` lists the choices the build knows on that platform; the settings in the apps show only those
+that can be used on that computer (`--check`: "Can be used here"). Beyond the CPU, only DirectML on
+Windows is bundled. ONNX Runtime (1.18 or newer) is loaded when the plugin first describes its settings, from `--onnxruntime PATH`,
 `ORT_DYLIB_PATH`, or `libonnxruntime.so.1` / `onnxruntime.dll` beside the program or in an
 `onnxruntime/lib` folder beside its `bin/`. Before the accelerator is used, its answers on a test
 picture are compared with the CPU's. **Detection never stops for it:** when ONNX Runtime or the
 device cannot be loaded, its answers differ, or it fails three pictures in a row, detection carries
 on on the CPU, the camera's status says so (`CPU detection 40 ms/picture (CUDA failed)`), and
-the reason and what to do (for example "no NVIDIA driver, or one too old for CUDA 12") are in the
-log, on the camera's page in NeuroWatch and the portal, and in `--check`. Saving the camera's settings tries
+the camera's page in NeuroWatch and the portal says it in plain words. The technical reason and what to
+do (for example "no NVIDIA driver, or one too old for CUDA 12") are in the log and in `--check`. Saving the camera's settings tries
 the device again. The library's path is not a setting in the apps, so nobody who can only change settings
 can make the plugin load a file. ONNX Runtime's answers have been compared with tract's on its
-CPU provider; the accelerators themselves have not been tried on real hardware yet.
+CPU provider. DirectML has been tried on an NVIDIA GTX 1060 with Windows 11 (7 to 8 ms a picture, against
+49 to 63 ms on that computer's CPU, 28 December 2026); the other accelerators have not been tried on real
+hardware yet.
 
 **TensorRT with Automatic.** TensorRT is faster than CUDA on the same GPU, but its first start
 builds an engine for the model and the GPU, which takes minutes. Automatic never waits for that:

@@ -103,6 +103,26 @@ Copy-Item -Recurse -Force $Licenses (Join-Path $BundleDir 'gstreamer/licenses')
 $Crt = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC*.CRT') -Directory | Select-Object -First 1
 if (-not $Crt) { throw 'MSVC x64 redistributable runtime missing' }
 Copy-Item (Join-Path $Crt.FullName '*.dll') $Bin -Force
+# ONNX Runtime with DirectML, for detection on any DirectX 12 graphics card.
+# It uses the DirectML.dll that comes with Windows (its own licence does not
+# suit an Apache-2.0 package, so none is shipped); where that one is missing
+# or too old, detection stays on the processor.
+$OrtVersion = '1.24.4'
+$OrtSha256 = '57e9f11b73437bef7a309496135d4c1f96b1a8e9ddba60013fa27bfc1d788681'
+$OrtDir = Join-Path $WorkDir 'onnxruntime'
+$OrtZip = Join-Path $WorkDir 'onnxruntime.zip'
+$OrtId = 'microsoft.ml.onnxruntime.directml'
+Invoke-Native 'curl.exe' @('--fail', '--location', '--silent', '--show-error', '--retry', '4',
+    '--output', $OrtZip, "https://api.nuget.org/v3-flatcontainer/$OrtId/$OrtVersion/$OrtId.$OrtVersion.nupkg")
+$got = (Get-FileHash -Algorithm SHA256 $OrtZip).Hash.ToLowerInvariant()
+if ($got -ne $OrtSha256) { throw "ONNX Runtime $OrtVersion has SHA-256 $got, not $OrtSha256" }
+Expand-Archive -Path $OrtZip -DestinationPath $OrtDir
+Copy-Item (Join-Path $OrtDir 'runtimes/win-x64/native/onnxruntime.dll') $Bin
+$OrtLicenses = Join-Path $BundleDir 'onnxruntime/licenses'
+New-Item -ItemType Directory -Force -Path $OrtLicenses | Out-Null
+foreach ($file in @('LICENSE', 'ThirdPartyNotices.txt')) {
+    Copy-Item (Join-Path $OrtDir $file) $OrtLicenses
+}
 
 Write-Host '[3/5] Checking the bundle without the GStreamer install'
 $SavedPath = $env:PATH
@@ -115,6 +135,14 @@ try {
         Remove-Item "Env:$name" -ErrorAction SilentlyContinue
     }
     Invoke-Native (Join-Path $Bin 'nw-detect.exe') @('--check')
+    # The bundled ONNX Runtime loads and brings DirectML. On a build machine
+    # without a graphics card this must end on the processor, not in a crash.
+    $asked = & (Join-Path $Bin 'nw-detect.exe') --check --device directml 2>&1 | Out-String
+    Write-Host $asked
+    if ($LASTEXITCODE -ne 0) { throw "--check --device directml ended with $LASTEXITCODE" }
+    if ($asked -notmatch 'Can be used here: auto, cpu, directml\b') {
+        throw 'The bundled ONNX Runtime does not offer DirectML'
+    }
 } finally {
     $env:PATH = $SavedPath
     $env:LOCALAPPDATA = $SavedLocal

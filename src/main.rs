@@ -490,6 +490,11 @@ fn check(
         }
     }
     println!("Devices offered: {}", Device::choices().join(", "));
+    let usable: Vec<&str> = Device::usable(engine.onnxruntime.as_deref())
+        .into_iter()
+        .map(Device::id)
+        .collect();
+    println!("Can be used here: {}", usable.join(", "));
     println!("Model file: {}", loaded.name);
     println!(
         "Classes: {} ({} classes)",

@@ -91,18 +91,16 @@ fn device_label(device: Device, started_on: Device) -> String {
     }
 }
 
-/// `runtime`: an ONNX Runtime library is there.
-fn device_description(runtime: bool) -> String {
+/// `usable`: what the form offers.
+fn device_description(usable: &[Device]) -> String {
     let mut text = String::from("What runs the detection model for this camera.");
-    if Device::offers().any(|device| !matches!(device, Device::Auto | Device::Cpu)) {
+    if usable.len() > 2 {
         text.push_str(
-            " A graphics card or other accelerator needs ONNX Runtime and its own driver on the \
-             plugin's computer. One that cannot be used leaves detection on the CPU, and the \
-             status says why.",
+            " A graphics card is usually faster and leaves the processor free. If the one chosen \
+             can't be used, the processor does it and the status says so.",
         );
-        if !runtime {
-            text.push_str(" ONNX Runtime was not found there.");
-        }
+    } else {
+        text.push_str(" On this computer that is the processor.");
     }
     text
 }
@@ -150,10 +148,11 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
     let class_list = json!({"type": "array", "uniqueItems": true,
                             "items": {"enum": ids, "x-nw-labels": labels}});
     let include = json!(["include"]);
-    let (started_on, runtime) = crate::detector::started_with();
-    let devices: Vec<&str> = Device::choices();
-    let device_labels: serde_json::Map<String, serde_json::Value> = Device::offers()
-        .map(|device| {
+    let (started_on, usable) = crate::detector::started_with();
+    let devices: Vec<&str> = usable.iter().map(|device| device.id()).collect();
+    let device_labels: serde_json::Map<String, serde_json::Value> = usable
+        .iter()
+        .map(|&device| {
             (
                 device.id().to_owned(),
                 json!(device_label(device, started_on)),
@@ -255,7 +254,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
             "device": {
                 "enum": devices, "default": "auto", "x-nw-labels": device_labels,
                 "title": "Run detection on", "x-nw-section": "Speed and hardware",
-                "description": device_description(runtime)
+                "description": device_description(&usable)
             },
             "threads": {
                 "type": "integer", "minimum": 0, "maximum": crate::detector::cores(), "default": 0,
@@ -484,10 +483,13 @@ mod tests {
     fn where_detection_runs_is_in_the_form_with_what_this_system_offers() {
         let schema = config_schema(&crate::classes::ClassList::built_in().unwrap());
         let device = &schema["properties"]["device"];
-        assert_eq!(device["enum"], json!(Device::choices()));
+        let (_, usable) = crate::detector::started_with();
+        let usable: Vec<&str> = usable.iter().map(|device| device.id()).collect();
+        assert_eq!(device["enum"], json!(usable));
+        assert!(usable.starts_with(&["auto", "cpu"]));
         assert_eq!(device["default"], "auto");
         assert_eq!(device["x-nw-labels"]["cpu"], "CPU");
-        for id in Device::choices() {
+        for id in usable {
             assert!(device["x-nw-labels"][id].is_string(), "{id}");
         }
         let threads = &schema["properties"]["threads"];
@@ -505,11 +507,13 @@ mod tests {
         }
         assert_eq!(device_label(Device::Auto, Device::Cuda), "Automatic (CUDA)");
         assert_eq!(device_label(Device::Cpu, Device::Cuda), "CPU");
-        assert_eq!(
-            device_description(false).contains("not found"),
-            Device::choices().len() > 2
-        );
-        assert!(!device_description(true).contains("not found"));
+        let without = device_description(&[Device::Auto, Device::Cpu]);
+        assert!(without.contains("that is the processor"), "{without}");
+        let with = device_description(&[Device::Auto, Device::Cpu, Device::DirectMl]);
+        assert!(with.contains("graphics card"), "{with}");
+        for text in [without, with] {
+            assert!(!text.contains("ONNX") && !text.contains("driver"), "{text}");
+        }
     }
 
     /// Documents CURRENT behaviour, not a decided one: Detector asks for a

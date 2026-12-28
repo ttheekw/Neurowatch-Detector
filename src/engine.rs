@@ -126,6 +126,18 @@ impl Device {
         Self::ALL.into_iter().filter(|device| device.offered())
     }
 
+    /// What can be chosen on this computer: Automatic, the CPU, and what the
+    /// ONNX Runtime found here (`asked`, or where this build looks) can run.
+    /// The settings form shows only these, so nobody is asked to install
+    /// anything; a choice saved elsewhere is still taken, and falls back.
+    pub fn usable(asked: Option<&std::path::Path>) -> Vec<Self> {
+        Self::offers()
+            .filter(|device| {
+                matches!(device, Self::Auto | Self::Cpu) || provider_present(*device, asked)
+            })
+            .collect()
+    }
+
     /// What [`Device::Auto`] tries, in order, before the CPU. TensorRT is
     /// not among them: its first start takes minutes, so Automatic starts on
     /// CUDA and readies it in the background (or loads the engine an earlier
@@ -184,7 +196,8 @@ pub struct Fallback {
     pub wanted: Device,
     /// A few words for the status: `CUDA failed`, `no ONNX Runtime`.
     pub short: String,
-    /// The reason and what to do about it, in a sentence or two.
+    /// The reason and what to do about it, with the technical words: for the
+    /// log and `--check`. The app shows [`Fallback::plainly`].
     pub why: String,
 }
 
@@ -195,6 +208,24 @@ impl Fallback {
             short: short.into(),
             why: why.into(),
         }
+    }
+
+    /// The same for the app: no library names and nothing to install by hand.
+    pub fn plainly(&self) -> String {
+        let hardware = match self.wanted {
+            Device::Auto | Device::Cpu | Device::DirectMl => "The graphics card",
+            Device::Cuda | Device::TensorRt => "The NVIDIA graphics card",
+            Device::OpenVino => "The Intel accelerator",
+        };
+        let driver = if self.why.contains("no NVIDIA driver") {
+            " Its driver is missing or too old: updating it may help."
+        } else {
+            ""
+        };
+        format!(
+            "{hardware} can't be used for detection on this computer, so the processor does it.{driver} \
+             Set Run detection on to Automatic to use the best this computer has."
+        )
     }
 }
 
@@ -534,14 +565,14 @@ pub use accelerated::{accelerate, gpu_advice, runtime_candidates, OrtRunner, NOT
 #[cfg(not(feature = "onnxruntime"))]
 pub use unaccelerated::{accelerate, OrtRunner};
 
-/// Whether an ONNX Runtime library is where this build looks for one (not
-/// whether it loads: only using it says that).
-pub fn runtime_present(asked: Option<&std::path::Path>) -> bool {
+/// Whether the ONNX Runtime found here has the provider `device` needs (not
+/// whether the hardware works: only using it says that). Loads it when found.
+fn provider_present(device: Device, asked: Option<&std::path::Path>) -> bool {
     #[cfg(feature = "onnxruntime")]
-    return runtime_candidates(asked).iter().any(|path| path.is_file());
+    return accelerated::provider_present(device, asked);
     #[cfg(not(feature = "onnxruntime"))]
     {
-        let _ = asked;
+        let _ = (device, asked);
         false
     }
 }
@@ -770,6 +801,23 @@ mod accelerated {
         }
     }
 
+    /// [`super::provider_present`].
+    pub fn provider_present(device: Device, asked: Option<&Path>) -> bool {
+        if !runtime_candidates(asked).iter().any(|path| path.is_file())
+            || load_runtime(asked).is_err()
+        {
+            return false;
+        }
+        std::panic::catch_unwind(|| match device {
+            Device::Auto | Device::Cpu => Ok(true),
+            Device::Cuda => CUDA::default().is_available(),
+            Device::TensorRt => TensorRT::default().is_available(),
+            Device::OpenVino => OpenVINO::default().is_available(),
+            Device::DirectMl => DirectML::default().is_available(),
+        })
+        .is_ok_and(|present| present.unwrap_or(false))
+    }
+
     /// The model on the accelerator `options` asks for (None: tract, as
     /// asked or as [`Device::Auto`] found nothing), or why it is not.
     pub fn accelerate(
@@ -788,7 +836,10 @@ mod accelerated {
                 tracing::debug!(%why, "Detection on the CPU");
                 return Ok(None);
             }
-            Err(why) => return Err(Fallback::new(first, "no ONNX Runtime", why)),
+            Err(why) => {
+                let short = format!("{} not available", first.shown());
+                return Err(Fallback::new(first, short, why));
+            }
         };
         let mut reasons = Vec::new();
         for device in candidates {
@@ -1149,6 +1200,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_app_is_never_told_to_install_a_library() {
+        for wanted in Device::ALL {
+            for error in [
+                "CUDA failure 35",
+                "libcudnn.so.9: cannot open shared object file",
+                "not enabled in this build",
+                "E_FAIL",
+            ] {
+                let why = format!("{}. ({error})", gpu_advice_for_test(wanted, error));
+                let said = Fallback::new(wanted, "failed", why).plainly();
+                for word in ["install", "ONNX", "CUDA", "cuDNN", "--", "PATH", "error"] {
+                    assert!(!said.contains(word), "{wanted:?}, {error}: {said}");
+                }
+                assert!(said.contains("the processor does it"), "{said}");
+                assert_eq!(
+                    said.contains("driver"),
+                    error == "CUDA failure 35"
+                        && matches!(wanted, Device::Cuda | Device::TensorRt)
+                        && cfg!(feature = "onnxruntime")
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "onnxruntime")]
+    use super::gpu_advice as gpu_advice_for_test;
+    #[cfg(not(feature = "onnxruntime"))]
+    fn gpu_advice_for_test(_: Device, error: &str) -> String {
+        error.into()
+    }
+
+    #[test]
     fn the_cpu_and_auto_are_always_offered() {
         assert_eq!("auto".parse::<Device>(), Ok(Device::Auto));
         assert_eq!("cpu".parse::<Device>(), Ok(Device::Cpu));
@@ -1356,8 +1439,15 @@ mod tests {
         };
         if Device::Cuda.offered() {
             let fallback = accelerate(b"", &cuda).err().unwrap();
-            assert_eq!(fallback.short, "no ONNX Runtime");
+            assert_eq!(fallback.short, "CUDA not available");
+            // `--check` and the log say what is missing; the app does not.
             assert!(fallback.why.contains("--onnxruntime"), "{}", fallback.why);
+            assert!(fallback.plainly().contains("the processor does it"));
         }
+        // Without a runtime only what always works can be chosen.
+        assert_eq!(
+            Device::usable(auto.onnxruntime.as_deref()),
+            [Device::Auto, Device::Cpu]
+        );
     }
 }

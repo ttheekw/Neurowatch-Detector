@@ -1044,7 +1044,7 @@ impl Run {
         self.frames += 1;
         self.measured += 1;
         // Why the model is not on the accelerator asked for, whoever decodes.
-        let engine_note = self.model.engine().fallback.map(|fallback| fallback.why);
+        let engine_note = self.model.engine().fallback.map(|why| why.plainly());
         let decoding_notes = if self.raw_layout.is_none() {
             vec![&self.decoder_note, &self.scaler_note]
         } else {

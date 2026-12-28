@@ -1120,12 +1120,12 @@ pub fn as_started() -> anyhow::Result<Arc<Detectors>> {
 
 /// The device the program was started with, and whether an ONNX Runtime
 /// library is there: what the settings form says about them.
-pub fn started_with() -> (Device, bool) {
-    started().map_or((Device::Auto, false), |all| {
+pub fn started_with() -> (Device, Vec<Device>) {
+    started().map_or((Device::Auto, vec![Device::Auto, Device::Cpu]), |all| {
         let options = &all.base.options;
         (
             options.device,
-            crate::engine::runtime_present(options.onnxruntime.as_deref()),
+            Device::usable(options.onnxruntime.as_deref()),
         )
     })
 }

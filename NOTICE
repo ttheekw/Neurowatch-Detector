@@ -27,6 +27,10 @@ Third-party software (GStreamer, FFmpeg and the Rust libraries this program
 uses) is under its own licences. Release packages carry the GStreamer and
 FFmpeg licences under gstreamer/licenses.
 
+The Windows packages include ONNX Runtime (https://onnxruntime.ai),
+Copyright (c) Microsoft Corporation, under the MIT License; its licence and
+third-party notices are under onnxruntime/licenses.
+
 The built-in detection model, models/yolox_nano.onnx, is YOLOX-Nano from
 https://github.com/Megvii-BaseDetection/YOLOX (release 0.1.1rc0),
 Copyright (c) 2021-2022 Megvii Inc., licensed under the Apache License,
