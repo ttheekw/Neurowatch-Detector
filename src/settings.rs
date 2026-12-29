@@ -268,6 +268,9 @@ pub struct DetectSettings {
     /// An object that has not moved for this long is stationary: it no longer
     /// starts or keeps an event (0: never).
     pub stationary_after_sec: f32,
+    /// When it runs: always, or at chosen times of the week.
+    #[serde(flatten)]
+    pub schedule: crate::schedule::Schedule,
 }
 
 impl Default for DetectSettings {
@@ -285,6 +288,7 @@ impl Default for DetectSettings {
             device: crate::engine::Device::default(),
             threads: 0,
             zones: vec![],
+            schedule: crate::schedule::Schedule::default(),
         }
     }
 }
@@ -513,6 +517,7 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
             return Err(format!("Unknown alert class {id:?}"));
         }
     }
+    settings.schedule.validate()?;
     if !settings.stationary_after_sec.is_finite()
         || !(0.0..=600.0).contains(&settings.stationary_after_sec)
     {
@@ -611,6 +616,25 @@ mod tests {
             .iter()
             .map(|c| (c.id.as_str(), c.confidence))
             .collect()
+    }
+
+    #[test]
+    fn a_camera_can_run_at_chosen_times_and_always_does_without() {
+        let classes = ClassList::built_in().unwrap();
+        let validate = |value| super::validate(&value, &classes);
+        assert_eq!(
+            validate(serde_json::json!({})).unwrap().schedule,
+            crate::schedule::Schedule::default()
+        );
+        let settings = validate(serde_json::json!({
+            "schedule": "times", "schedule_sat": "all_day", "schedule_from": "08:30"
+        }))
+        .unwrap();
+        assert_eq!(settings.schedule.schedule, crate::schedule::Mode::Times);
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["schedule_from"], "08:30", "beside the other settings");
+        assert!(validate(serde_json::json!({"schedule": "sometimes"})).is_err());
+        assert!(validate(serde_json::json!({"schedule_from": "8"})).is_err());
     }
 
     #[test]

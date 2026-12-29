@@ -159,7 +159,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
             )
         })
         .collect();
-    json!({
+    let mut schema = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         // The order the settings form shows them in (JSON objects lose theirs).
@@ -360,7 +360,9 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                 }
             }
         }
-    })
+    });
+    crate::schedule::describe(&mut schema);
+    schema
 }
 
 #[cfg(test)]

@@ -290,6 +290,7 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 | Processor threads | 0 | How many threads look at one picture on the CPU (0: as the plugin was started, normally one) |
 | Video decoder | Automatic | Hardware decoders first, falling back to the CPU |
 | Watched areas | whole picture | Watched and ignored areas; an object is where it stands (the middle of its box's bottom edge). Each area can apply to chosen kinds of object (every kind when none are chosen). Per watched area: confidence, confirmed at, smallest and largest box per kind, time in the area, pictures in a row (3), minimum speed (with the real side lengths of a 4-corner area on the ground), and whether events and alerts need it |
+| When it runs | Always | Always, or only at chosen times of the week; see [When it runs](#when-it-runs) |
 
 **An area's own confidence and sizes.** Under *Confidence and size here*, choose a kind of object
 and set, for that area alone:
@@ -490,6 +491,21 @@ time per picture and, if it fell back, why. Builds without the default `onnxrunt
 **Accuracy.** A small model trained on everyday photos: good on people and vehicles at normal
 CCTV distances in daylight, weaker on small, distant or night-time objects. Raise the confidence
 or use zones where it reports things that are not there.
+
+### When it runs
+
+Each camera's settings have **When it runs**: *Always* (the default), or *Only at chosen times*,
+with one start and one stop time and, for each day, *At these times*, *All day* or *Off*. For
+example, 18:00 until 08:00 on weekdays and *All day* on Saturday and Sunday. A stop earlier than
+the start is on the next morning and belongs to the day it started on. Times are quarters of an
+hour on the clock of the computer the plugin runs on, daylight saving included. That matters when
+the plugin runs on another computer than NeuroWatch, or NeuroWatch is set to another time zone.
+
+Outside its times a camera's video is neither decoded nor analysed: an open event ends, and there
+are no new events, alerts or drawings. NeuroWatch goes on recording; a camera that keeps only
+events keeps all its video meanwhile, unless something else detects events on it. The plugin's
+status is then `waiting`, with the detail "Paused until 22:00". Without shared pictures, analysis
+starts again at the camera's first keyframe after the start time.
 
 ## Develop
 

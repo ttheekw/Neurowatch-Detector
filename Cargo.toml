@@ -1,6 +1,6 @@
 [package]
 name         = "nw-detect"
-version      = "0.3.1"
+version      = "0.4.0"
 edition      = "2021"
 license      = "Apache-2.0"
 rust-version = "1.88"
@@ -46,7 +46,7 @@ default = ["onnxruntime"]
 onnxruntime = ["dep:ort"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [profile.dev]
 opt-level = 1

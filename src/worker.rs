@@ -11,6 +11,7 @@ use crate::manifest::{OBJECTS, ZONES};
 use crate::motion::Motion;
 use crate::objects::Objects;
 use crate::scaling::{self, GpuScale, Scaler};
+use crate::schedule::{self, Moment};
 use crate::settings::DetectSettings;
 use gstreamer::prelude::*;
 use gstreamer_video::prelude::*;
@@ -51,6 +52,8 @@ const MAX_ANALYSIS_WIDTH: usize = 1280;
 fn analysis_width(models: &Detectors) -> usize {
     models.width().clamp(ANALYSIS_WIDTH, MAX_ANALYSIS_WIDTH)
 }
+/// How often the camera's times are compared with the clock.
+const SCHEDULE_EVERY: Duration = Duration::from_secs(1);
 /// A decoder that failed is rebuilt after this pause, from a keyframe.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// A hardware decoder with no picture to show for itself after this long has
@@ -580,6 +583,10 @@ struct Run {
     waiting_keyframe: bool,
     retry_at: Option<Instant>,
     moving: bool,
+    /// Outside its times ([`schedule`]): nothing is decoded or analysed.
+    paused: bool,
+    schedule_checked: Option<Instant>,
+    clock: fn() -> Option<Moment>,
     model: Arc<Detectors>,
     /// The objects followed over pictures, and the rules on them.
     objects: Objects,
@@ -641,6 +648,9 @@ impl Run {
             waiting_keyframe: true,
             retry_at: None,
             moving: false,
+            paused: false,
+            schedule_checked: None,
+            clock: schedule::now,
             event: BTreeMap::new(),
             drawn: [false; 2],
             last_ms: None,
@@ -668,9 +678,50 @@ impl Run {
                 let Ok(input) = inputs.try_recv() else { break };
                 self.input(input, lost);
             }
+            self.step();
+        }
+    }
+
+    /// One round of the loop, after the input that was waiting.
+    fn step(&mut self) {
+        self.follow_schedule();
+        if self.paused {
+            // Take what arrives and drop it, so the first picture after the
+            // pause is a new one.
+            let _ = self.pictures.poll();
+        } else {
             self.source();
             self.pictures();
-            self.report();
+        }
+        self.report();
+    }
+
+    /// Pause and go on at the camera's times. A pause ends what is open and
+    /// frees the decoder; its state is `Waiting`, never `Running`: NeuroWatch
+    /// then keeps all video of a camera that records only events.
+    fn follow_schedule(&mut self) {
+        if self
+            .schedule_checked
+            .is_some_and(|at| at.elapsed() < SCHEDULE_EVERY)
+        {
+            return;
+        }
+        self.schedule_checked = Some(Instant::now());
+        let pause = self.settings.schedule.paused((self.clock)());
+        if pause.is_some() != self.paused {
+            tracing::info!(
+                binding = self.binding,
+                paused = pause.is_some(),
+                "Camera schedule"
+            );
+            self.paused = pause.is_some();
+            self.restart();
+            self.retry_at = None;
+            self.state = BindingState::Waiting;
+            self.detail = None;
+        }
+        if self.paused {
+            self.detail = pause;
         }
     }
 
@@ -691,7 +742,7 @@ impl Run {
                     }
                 }
                 let unit = Arc::new(unit);
-                if self.pictures.unit(Arc::clone(&unit)) {
+                if self.pictures.unit(Arc::clone(&unit)) && !self.paused {
                     self.unit(&unit);
                 }
             }
@@ -715,6 +766,7 @@ impl Run {
                 let decoder_changed = settings.decoder != self.settings.decoder;
                 let rate_changed = settings.analysis_fps != self.settings.analysis_fps;
                 self.settings = settings;
+                self.schedule_checked = None;
                 let width = analysis_width(&self.model);
                 self.choose_model(true);
                 if rate_changed || width != analysis_width(&self.model) {
@@ -2057,5 +2109,140 @@ mod fallback_tests {
             run.scaler_note.as_deref(),
             Some("Scaling on the CPU: vapostproc kept failing while running")
         );
+    }
+
+    /// Everything sent, as (method, state or event number, detail).
+    struct Said(std::sync::Mutex<Vec<(String, String, String)>>);
+    impl Sender for Said {
+        fn send(&self, message: Message) {
+            if let Message::Notification { method, params, .. } = message {
+                let status = &params["bindings"][0];
+                let what = status["state"].as_str().map_or_else(
+                    || params["event"].to_string(),
+                    std::borrow::ToOwned::to_owned,
+                );
+                let detail = status["detail"].as_str().unwrap_or_default().to_owned();
+                self.0.lock().unwrap().push((method, what, detail));
+            }
+        }
+    }
+
+    fn monday(hour: u16) -> Option<Moment> {
+        Some(Moment {
+            day: 0,
+            minute: hour * 60,
+        })
+    }
+
+    /// The next look at the clock and the next status, now.
+    fn round(run: &mut Run, clock: fn() -> Option<Moment>) {
+        run.clock = clock;
+        run.schedule_checked = None;
+        run.reported = Instant::now() - STATUS_EVERY;
+        run.step();
+    }
+
+    #[test]
+    fn a_pause_ends_the_open_event_and_says_until_when_and_the_next_time_starts_afresh() {
+        let classes = crate::classes::ClassList::built_in().unwrap();
+        let settings = crate::settings::validate(&serde_json::json!({}), &classes).unwrap();
+        let sent = Arc::new(Said(Default::default()));
+        let mut run = Run::new(
+            1,
+            settings,
+            detector::as_started().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            sent.clone(),
+        );
+        run.settings.schedule = serde_json::from_value(serde_json::json!({
+            "schedule": "times", "schedule_from": "22:00", "schedule_until": "06:00"
+        }))
+        .unwrap();
+        let log = || sent.0.lock().unwrap().clone();
+        round(&mut run, || monday(23));
+        assert!(!run.paused);
+        for step in 0..12 {
+            let person = detector::Detection {
+                class: 0,
+                id: "person".into(),
+                label: "Person".into(),
+                score: 0.9,
+                rect: [0.1 + step as f32 * 0.02, 0.3, 0.1, 0.3],
+            };
+            run.detected(step * 200, Ok(vec![person]));
+        }
+        let count = |method: &str| log().iter().filter(|m| m.0 == method).count();
+        assert_eq!(
+            (count(method::EVENT_START), count(method::EVENT_END)),
+            (1, 0)
+        );
+
+        round(&mut run, || monday(12));
+        assert!(run.paused && run.decoder.is_none());
+        assert_eq!(count(method::EVENT_END), 1);
+        let status = log().last().unwrap().clone();
+        assert_eq!(status.0, method::STATUS);
+        // Not `running`: NeuroWatch goes on keeping all of the camera's video.
+        assert_eq!(status.1, "waiting");
+        assert_eq!(status.2, "Paused until 22:00");
+        round(&mut run, || monday(13));
+        assert_eq!(count(method::EVENT_END), 1);
+
+        // Settings saved meanwhile change nothing, unless they are the times.
+        let lost = AtomicBool::new(false);
+        let mut settings = run.settings.clone();
+        settings.cooldown_sec = 20.0;
+        run.input(Input::Settings(settings.clone()), &lost);
+        run.step();
+        assert!(run.paused);
+        settings.schedule = Default::default();
+        run.input(Input::Settings(settings), &lost);
+        run.reported = Instant::now() - STATUS_EVERY;
+        run.step();
+        assert!(!run.paused, "always, at once");
+        assert_eq!(log().last().unwrap().1, "waiting");
+        assert_eq!(log().last().unwrap().2, "", "no pause named any more");
+        assert!(run.waiting_keyframe);
+    }
+
+    #[test]
+    fn nothing_is_decoded_in_a_pause_and_a_keyframe_after_it_starts_the_decoder() {
+        gstreamer::init().unwrap();
+        let mut run = run();
+        run.settings.decoder = crate::decoding::DecoderChoice::Software;
+        run.settings.schedule = serde_json::from_value(serde_json::json!({
+            "schedule": "times", "schedule_from": "22:00", "schedule_until": "06:00"
+        }))
+        .unwrap();
+        let lost = AtomicBool::new(false);
+        let format = StreamFormat {
+            binding: 1,
+            codec: Codec::H264,
+            width: 320,
+            height: 180,
+        };
+        let keyframe = |seq| {
+            Input::Unit(MediaUnit {
+                binding: 1,
+                media: nw_analytics_protocol::frame::MediaKind::Video,
+                flags: nw_analytics_protocol::frame::flags::KEYFRAME,
+                seq,
+                time_us: 0,
+                pts_ns: Some(0),
+                dts_ns: None,
+                data: vec![0, 0, 0, 1, 0x65],
+            })
+        };
+        run.input(Input::Format(format), &lost);
+        round(&mut run, || monday(12));
+        run.input(keyframe(1), &lost);
+        run.step();
+        assert!(run.decoder.is_none(), "paused");
+        round(&mut run, || monday(22));
+        run.input(keyframe(2), &lost);
+        assert!(run.decoder.is_some(), "running again");
+        // A clock that can't be read never pauses it.
+        round(&mut run, || None);
+        assert!(!run.paused);
     }
 }

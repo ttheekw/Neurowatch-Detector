@@ -27,6 +27,7 @@ pub mod models;
 mod motion;
 pub mod objects;
 pub mod scaling;
+pub mod schedule;
 pub mod server;
 pub mod settings;
 pub mod worker;
