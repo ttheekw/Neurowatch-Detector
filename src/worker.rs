@@ -2158,7 +2158,7 @@ mod fallback_tests {
             sent.clone(),
         );
         run.settings.schedule = serde_json::from_value(serde_json::json!({
-            "schedule": "times", "schedule_from": "22:00", "schedule_until": "06:00"
+            "run_windows": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "22:00", "end": "06:00"}]
         }))
         .unwrap();
         let log = || sent.0.lock().unwrap().clone();
@@ -2214,7 +2214,7 @@ mod fallback_tests {
         let mut run = run();
         run.settings.decoder = crate::decoding::DecoderChoice::Software;
         run.settings.schedule = serde_json::from_value(serde_json::json!({
-            "schedule": "times", "schedule_from": "22:00", "schedule_until": "06:00"
+            "run_windows": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "22:00", "end": "06:00"}]
         }))
         .unwrap();
         let lost = AtomicBool::new(false);

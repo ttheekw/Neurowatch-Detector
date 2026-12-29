@@ -494,12 +494,15 @@ or use zones where it reports things that are not there.
 
 ### When it runs
 
-Each camera's settings have **When it runs**: *Always* (the default), or *Only at chosen times*,
-with one start and one stop time and, for each day, *At these times*, *All day* or *Off*. For
-example, 18:00 until 08:00 on weekdays and *All day* on Saturday and Sunday. A stop earlier than
-the start is on the next morning and belongs to the day it started on. Times are quarters of an
-hour on the clock of the computer the plugin runs on, daylight saving included. That matters when
-the plugin runs on another computer than NeuroWatch, or NeuroWatch is set to another time zone.
+Each camera's settings have **When it runs**: *Always* (the default), or *Only at chosen times*.
+For chosen times, drag over a week of days and hours, as in the camera's recording schedule: blue
+is when the plugin runs, the rest is paused. For example, paint 18:00 to 08:00 on weekdays and the
+whole of Saturday and Sunday. Paint in steps of an hour or 15 minutes, or open **Exact Times** to
+set days, a start and an end to the minute; an end earlier than the start is on the next morning.
+With nothing painted the plugin always runs. NeuroWatch 0.3.0 or newer shows this setting.
+
+Times follow the clock of the computer the plugin runs on, daylight saving included. That matters
+when the plugin runs on another computer than NeuroWatch, or NeuroWatch is set to another time zone.
 
 Outside its times a camera's video is neither decoded nor analysed: an open event ends, and there
 are no new events, alerts or drawings. NeuroWatch goes on recording; a camera that keeps only

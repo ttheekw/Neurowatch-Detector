@@ -626,15 +626,16 @@ mod tests {
             validate(serde_json::json!({})).unwrap().schedule,
             crate::schedule::Schedule::default()
         );
-        let settings = validate(serde_json::json!({
-            "schedule": "times", "schedule_sat": "all_day", "schedule_from": "08:30"
-        }))
-        .unwrap();
-        assert_eq!(settings.schedule.schedule, crate::schedule::Mode::Times);
+        let window = |start: &str| serde_json::json!({"run_windows": [{"days": [5, 6], "start": start, "end": "00:00"}]});
+        let settings = validate(window("08:30")).unwrap();
+        assert_eq!(settings.schedule.run_windows.len(), 1);
         let saved = serde_json::to_value(&settings).unwrap();
-        assert_eq!(saved["schedule_from"], "08:30", "beside the other settings");
-        assert!(validate(serde_json::json!({"schedule": "sometimes"})).is_err());
-        assert!(validate(serde_json::json!({"schedule_from": "8"})).is_err());
+        let expected = window("08:30");
+        assert_eq!(
+            saved["run_windows"], expected["run_windows"],
+            "beside the other settings"
+        );
+        assert!(validate(window("8")).is_err());
     }
 
     #[test]
