@@ -119,20 +119,15 @@ impl Camera {
 
     fn settings(&self, settings: DetectSettings) {
         self.worker.offer(Input::Settings(settings));
-        // Wait for the old drawing to be cleared before sending the next
-        // picture, so that picture is analysed with the new settings.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let Message::Notification { method, params } = self
-                .received
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap()
-            else {
-                continue;
-            };
-            if method == method::OVERLAY && params["layer"] == "objects" && params["seq"].is_null()
-            {
-                return;
+        // Taken within one round of the worker, so the next picture is analysed
+        // with them. What was drawn stays until then: nothing is cleared.
+        std::thread::sleep(Duration::from_millis(500));
+        for message in self.received.try_iter() {
+            if let Message::Notification { method, params } = message {
+                assert!(
+                    method != method::OVERLAY || !params["seq"].is_null(),
+                    "saving settings cleared a layer"
+                );
             }
         }
     }

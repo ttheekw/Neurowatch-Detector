@@ -809,7 +809,8 @@ impl Run {
                 let width = analysis_width(&self.model);
                 self.choose_model(true);
                 if rate_changed || width != analysis_width(&self.model) {
-                    self.restart();
+                    self.stop_decoding();
+                    self.changed_source = None;
                 }
                 if decoder_changed {
                     self.failed_decoders.clear();
@@ -824,10 +825,14 @@ impl Run {
                     self.retry_at = None;
                     // Desktop pictures need no decoder of this camera's own.
                     if self.raw_layout.is_none() {
-                        self.restart();
+                        self.stop_decoding();
+                        self.changed_source = None;
                     }
                 }
-                self.reset_detection();
+                // What is drawn is the last picture's own and stays until the next
+                // result: clearing it left the viewer with plain video for as
+                // long as a slow model takes, on every save.
+                self.forget_objects();
             }
         }
     }
@@ -924,9 +929,14 @@ impl Run {
     }
 
     fn reset_detection(&mut self) {
-        self.finish_activity();
+        self.forget_objects();
         self.clear_layer(OBJECTS);
         self.clear_layer(ZONES);
+    }
+
+    /// The next picture is judged on its own; an event going on ends.
+    fn forget_objects(&mut self) {
+        self.finish_activity();
         self.activity = Activity::new(&self.settings);
         self.objects = Objects::new();
         self.motion = Motion::default();
@@ -2452,6 +2462,35 @@ mod fallback_tests {
         run.restart();
         assert_eq!(run.drawn, [false; 2]);
         assert_eq!(run.last_ms, None);
+    }
+
+    /// Saving a camera's settings cleared its drawings, and the view played plain
+    /// video until a slow model's next result (2026-12-30).
+    #[test]
+    fn saved_settings_leave_the_last_result_until_the_next_one() {
+        let mut run = run();
+        run.last_ms = Some(20_000);
+        run.drawn = [true; 2];
+        let lost = AtomicBool::new(false);
+        let mut settings = run.settings.clone();
+        settings.cooldown_sec = 20.0;
+        run.input(Input::Settings(settings.clone()), &lost);
+        assert_eq!(run.drawn, [true; 2]);
+        assert_eq!(run.last_ms, None, "objects and events start anew");
+        // One that needs another decoder too.
+        settings.analysis_fps += 1;
+        run.input(Input::Settings(settings.clone()), &lost);
+        assert_eq!(run.drawn, [true; 2]);
+        assert!(run.waiting_keyframe);
+        // A pause clears: nothing is analysed any more.
+        settings.schedule = serde_json::from_value(serde_json::json!({
+            "run_windows": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "22:00", "end": "06:00"}]
+        }))
+        .unwrap();
+        run.input(Input::Settings(settings), &lost);
+        round(&mut run, || monday(12));
+        assert!(run.paused);
+        assert_eq!(run.drawn, [false; 2]);
     }
 
     #[test]
