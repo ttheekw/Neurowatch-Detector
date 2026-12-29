@@ -35,14 +35,27 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 /// Units waiting for the decoder; more and the oldest are lost (the worker
-/// restarts from the next keyframe).
-const QUEUE: usize = 64;
+/// waits for the next keyframe). A large model can take seconds for one
+/// picture, and nothing is taken from here meanwhile: room for 10 s of a
+/// 50 fps camera.
+const QUEUE: usize = 512;
 const STATUS_EVERY: Duration = Duration::from_secs(2);
 /// How long a drawing stays without a newer one: a little over the gap
-/// between analysed pictures, so a stalled analysis leaves nothing stale.
-fn drawing_ttl_ms(fps: u8) -> u32 {
-    1000 / u32::from(fps.max(1)) + 1000
+/// between analysed pictures, so a stalled analysis leaves nothing stale. It
+/// counts from its picture, and a model that takes seconds (`took`) sends this
+/// drawing that late and the next one as long after it.
+fn drawing_ttl_ms(fps: u8, took: Duration) -> u32 {
+    let late = u32::try_from(took.as_millis().saturating_mul(2)).unwrap_or(u32::MAX);
+    (1000 / u32::from(fps.max(1)) + 1000)
+        .saturating_add(late)
+        .min(LONGEST_DRAWING_MS)
 }
+/// The longest NeuroWatch keeps a drawing.
+const LONGEST_DRAWING_MS: u32 = 10_000;
+/// A picture that took this long leaves the camera's newer ones waiting: the
+/// next one analysed is a recent one, looked for during [`CATCH_UP`].
+const SLOW: Duration = Duration::from_millis(500);
+const CATCH_UP: Duration = Duration::from_secs(1);
 /// Pictures are scaled to this width (height keeps the shape) before the
 /// model letterboxes them: the built-in model's input side. A camera with a
 /// larger model gets them as wide as that takes ([`analysis_width`]).
@@ -606,6 +619,14 @@ struct Run {
     reported: Instant,
     /// How long detection took on the last pictures, for the status.
     times: InferenceTimes,
+    /// How long the newest picture took.
+    took: Duration,
+    /// After a slow one, until when older pictures are passed over, and the
+    /// newest of those, in case none more recent comes.
+    catch_up: Option<Instant>,
+    passed_over: Option<AnalyzedPicture>,
+    /// The capture time of the newest video given to the decoder.
+    newest_ms: i64,
     /// The device they were taken on.
     timed_on: engine::Device,
 }
@@ -662,6 +683,10 @@ impl Run {
             fps: 0.0,
             reported: now - STATUS_EVERY,
             times: InferenceTimes::default(),
+            took: Duration::ZERO,
+            catch_up: None,
+            passed_over: None,
+            newest_ms: 0,
             timed_on: engine::Device::Cpu,
         }
     }
@@ -830,6 +855,7 @@ impl Run {
                         }
                     }
                 }
+                self.newest_ms = picture.identity.time_us / 1000;
                 if let Some(Err(error)) = self
                     .decoder
                     .as_ref()
@@ -860,6 +886,8 @@ impl Run {
         self.current_scaler = None;
         self.raw_layout = None;
         self.picture_seq = None;
+        self.catch_up = None;
+        self.passed_over = None;
         self.waiting_keyframe = true;
         self.reset_detection();
     }
@@ -980,6 +1008,7 @@ impl Run {
             return;
         }
         self.waiting_keyframe = false;
+        self.newest_ms = unit.time_us / 1000;
         let pushed = self
             .decoder
             .as_ref()
@@ -1080,14 +1109,43 @@ impl Run {
         loop {
             let pulled = match self.decoder.as_ref().map(Decoder::pull) {
                 Some(Ok(Some(picture))) => picture,
-                Some(Ok(None)) | None => return,
+                Some(Ok(None)) | None => {
+                    if self.catch_up.is_none_or(|until| Instant::now() >= until) {
+                        if let Some(picture) = self.passed_over.take() {
+                            self.analyse(picture);
+                        }
+                    }
+                    return;
+                }
                 Some(Err(error)) => {
                     self.fail(error.to_string(), Cause::Input);
                     return;
                 }
             };
-            self.picture(pulled);
+            if self.too_old(pulled.3) {
+                self.passed_over = Some(pulled);
+                continue;
+            }
+            self.analyse(pulled);
+            if self.catch_up.is_some() {
+                return; // take the video that arrived meanwhile first
+            }
         }
+    }
+
+    /// Whether a picture waited while a slow one was analysed and more recent
+    /// ones are on their way.
+    fn too_old(&self, time_ms: Option<i64>) -> bool {
+        let interval = 1000 / i64::from(self.settings.analysis_fps.max(1));
+        self.catch_up.is_some_and(|until| Instant::now() < until)
+            && time_ms.is_some_and(|at| self.newest_ms - at > interval + 300)
+    }
+
+    fn analyse(&mut self, picture: AnalyzedPicture) {
+        self.passed_over = None;
+        self.took = Duration::ZERO;
+        self.picture(picture);
+        self.catch_up = (self.took >= SLOW).then(|| Instant::now() + CATCH_UP);
     }
 
     fn picture(&mut self, (pixels, width, height, time_ms, seq): AnalyzedPicture) {
@@ -1149,13 +1207,14 @@ impl Run {
         let found = self
             .model
             .detect_classes(&pixels, width, height, &thresholds);
+        self.took = started.elapsed();
         let device = self.model.engine().device;
         if self.timed_on != device {
             // Loaded, or given up: another device's times say nothing.
             self.timed_on = device;
             self.times.clear();
         } else if found.is_ok() {
-            self.times.add(started.elapsed());
+            self.times.add(self.took);
         }
         if self.settings.motion_only && found.is_err() {
             // Try the next picture even if the regular check failed on a
@@ -1172,6 +1231,7 @@ impl Run {
             Ok(found) => {
                 let kept = detector::keep(found, &self.settings);
                 self.objects.observe(&kept, &self.settings, now_ms);
+                self.activity.set_patience(self.objects.patience_ms());
                 let present = self.objects.presence(&self.settings, now_ms);
                 let actions = self.activity.observe(&present, now_ms, self.picture_seq);
                 self.emit(actions);
@@ -1200,7 +1260,7 @@ impl Run {
                 layer: layer.into(),
                 items,
                 seq: self.picture_seq,
-                ttl_ms: Some(drawing_ttl_ms(self.settings.analysis_fps)),
+                ttl_ms: Some(drawing_ttl_ms(self.settings.analysis_fps, self.took)),
             },
         ));
     }
@@ -1220,7 +1280,7 @@ impl Run {
                 layer: layer.into(),
                 items: vec![],
                 seq: None,
-                ttl_ms: Some(drawing_ttl_ms(self.settings.analysis_fps)),
+                ttl_ms: Some(drawing_ttl_ms(self.settings.analysis_fps, self.took)),
             },
         ));
     }
@@ -2247,5 +2307,61 @@ mod fallback_tests {
         // A clock that can't be read never pauses it.
         round(&mut run, || None);
         assert!(!run.paused);
+    }
+
+    #[test]
+    fn a_drawing_lasts_until_the_next_one_however_slow_the_model() {
+        let ms = Duration::from_millis;
+        assert_eq!(drawing_ttl_ms(2, ms(40)), 1580, "a quick model");
+        assert_eq!(drawing_ttl_ms(10, ms(0)), 1100);
+        // It arrives 4 s after its picture and the next one 4 s after that.
+        assert_eq!(drawing_ttl_ms(2, ms(4000)), 9500);
+        assert_eq!(drawing_ttl_ms(2, ms(60_000)), LONGEST_DRAWING_MS);
+    }
+
+    #[test]
+    fn after_a_slow_picture_the_next_is_a_recent_one() {
+        let mut run = run();
+        run.newest_ms = 20_000;
+        assert!(
+            !run.too_old(Some(16_000)),
+            "a quick model takes each as it comes"
+        );
+        run.catch_up = Some(Instant::now() + CATCH_UP);
+        assert!(run.too_old(Some(16_000)));
+        assert!(!run.too_old(Some(19_500)));
+        assert!(!run.too_old(None));
+        run.catch_up = Some(Instant::now());
+        assert!(
+            !run.too_old(Some(16_000)),
+            "nothing newer came: this one then"
+        );
+    }
+
+    #[test]
+    fn a_slow_model_confirms_an_object_and_starts_its_event() {
+        let classes = crate::classes::ClassList::built_in().unwrap();
+        let settings = crate::settings::validate(&serde_json::json!({}), &classes).unwrap();
+        let sent = Arc::new(Said(Default::default()));
+        let mut run = Run::new(
+            1,
+            settings,
+            detector::as_started().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            sent.clone(),
+        );
+        for step in 0..4 {
+            let person = detector::Detection {
+                class: 0,
+                id: "person".into(),
+                label: "Person".into(),
+                score: 0.9,
+                rect: [0.1 + step as f32 * 0.03, 0.3, 0.1, 0.3],
+            };
+            run.detected(step * 4000, Ok(vec![person]));
+        }
+        let starts = sent.0.lock().unwrap();
+        let starts = starts.iter().filter(|m| m.0 == method::EVENT_START).count();
+        assert_eq!(starts, 1);
     }
 }

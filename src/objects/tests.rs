@@ -719,3 +719,36 @@ fn lowering_the_confidence_alone_makes_weak_sightings_count() {
         assert_eq!(!seen[3].is_empty(), counts, "confidence {confidence}");
     }
 }
+
+#[test]
+fn an_object_is_followed_with_a_model_that_takes_seconds_for_a_picture() {
+    // Seen on two pictures 4 s apart: confirmed, where 2 s made it a new object
+    // on every picture and nothing ever counted.
+    let s = settings(vec![]);
+    let mut objects = Objects::new();
+    let mut presence = vec![];
+    for step in 0..4 {
+        let x = 0.1 + step as f32 * 0.04;
+        let kept = crate::detector::keep(vec![person_at(x, 0.9)], &s);
+        objects.observe(&kept, &s, step * 4000);
+        presence.push(objects.presence(&s, step * 4000).len());
+    }
+    assert_eq!(presence, vec![0, 1, 1, 1]);
+    assert_eq!(objects.patience_ms(), 10_000);
+    // One picture without it does not lose it; it is not followed for ever.
+    objects.observe(&[], &s, 16_000);
+    assert_eq!(objects.objects.len(), 1);
+    objects.observe(&[], &s, 20_000);
+    objects.observe(&[], &s, 24_000);
+    assert_eq!(objects.objects.len(), 0);
+}
+
+#[test]
+fn one_interruption_does_not_make_a_quick_model_patient() {
+    let s = settings(vec![]);
+    let mut objects = Objects::new();
+    run(&mut objects, &s, 0, &vec![vec![person_at(0.1, 0.9)]; 5]);
+    objects.observe(&[], &s, 8000);
+    assert_eq!(objects.patience_ms(), LOST_MS);
+    assert_eq!(objects.objects.len(), 0);
+}

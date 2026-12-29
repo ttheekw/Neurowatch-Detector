@@ -483,7 +483,13 @@ many threads work on one picture: tract's matrix
 products on the CPU, or ONNX Runtime's CPU operators. The default is one thread on the CPU (as
 before; each camera has its own) and ONNX Runtime's own choice. The built-in model is small and gains
 little: on an 8-thread laptop busy with other work two threads took about a sixth off a picture's time
-and four or eight nothing. A larger `--model` may gain more; try `nw-detect --check --threads N`.
+and four or eight nothing. A larger model gains more: a YOLOX-M of 640×640 took about 1.9 s a
+picture with four threads there instead of 3.5 s with one. Try `nw-detect --check --threads N`.
+
+**A model that takes seconds for one picture** still works: drawings stay until the next result,
+objects are followed over the longer gaps, and each analysed picture is a recent one. But an object
+needs two sightings to count, so a car that crosses the picture between two of them starts no
+event. Choose a smaller model, more threads or a graphics card for those.
 `nw-detect --check --device cuda` loads the model where it would run, and prints the device, the
 time per picture and, if it fell back, why. Builds without the default `onnxruntime` feature
 (`cargo build --no-default-features`) run on the CPU only.

@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// How often an open event's peak score, area and zones are sent.
 pub const UPDATE_INTERVAL_MS: i64 = 2000;
-/// A sighting not yet long enough to report is forgotten after this gap.
+/// A sighting not yet long enough to report is forgotten after this gap, or
+/// after the longer one slow analysis needs ([`Activity::set_patience`]).
 const CANDIDATE_GAP_MS: i64 = 2000;
 
 /// `event` numbers this camera's events, from 1 (the daemon gives each its
@@ -66,6 +67,7 @@ pub struct Activity {
     next: u64,
     min_duration_ms: i64,
     cooldown_ms: i64,
+    candidate_gap_ms: i64,
 }
 
 impl Activity {
@@ -75,7 +77,14 @@ impl Activity {
             next: 0,
             min_duration_ms: (settings.min_duration_sec * 1000.0) as i64,
             cooldown_ms: (settings.cooldown_sec * 1000.0) as i64,
+            candidate_gap_ms: CANDIDATE_GAP_MS,
         }
+    }
+
+    /// How long the objects are followed unseen
+    /// ([`crate::objects::Objects::patience_ms`]).
+    pub fn set_patience(&mut self, patience_ms: i64) {
+        self.candidate_gap_ms = patience_ms.max(CANDIDATE_GAP_MS);
     }
 
     /// Whether there are no pending or open events.
@@ -148,7 +157,7 @@ impl Activity {
                 actions.push(update(*event, track));
                 actions.push(Action::End { event: *event });
                 gone.push(*event);
-            } else if !track.open && since > CANDIDATE_GAP_MS {
+            } else if !track.open && since > self.candidate_gap_ms {
                 gone.push(*event);
             }
         }
@@ -174,9 +183,8 @@ impl Activity {
         {
             return *event;
         }
-        let (cooldown, lost) = (self.cooldown_ms, |track: &Track| {
-            !present.iter().any(|other| other.object == track.object)
-        });
+        let (cooldown, candidate_gap) = (self.cooldown_ms, self.candidate_gap_ms);
+        let lost = |track: &Track| !present.iter().any(|other| other.object == track.object);
         let found = self
             .tracks
             .iter()
@@ -186,11 +194,7 @@ impl Activity {
                     && track.last_seen_ms < now_ms
                     && lost(track)
                     && now_ms.saturating_sub(track.last_seen_ms)
-                        < if track.open {
-                            cooldown
-                        } else {
-                            CANDIDATE_GAP_MS
-                        }
+                        < if track.open { cooldown } else { candidate_gap }
                     && same_place(&track.rect, &presence.rect)
             })
             .max_by_key(|(_, track)| track.last_seen_ms)

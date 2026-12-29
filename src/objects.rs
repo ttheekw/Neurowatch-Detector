@@ -27,8 +27,14 @@ use crate::settings::{ClassChoice, DetectSettings, Zone};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// An object not seen for this long is gone.
+/// An object not seen for this long is gone, unless pictures are analysed so
+/// slowly that this is less than [`MISSED`] of them ([`Objects::patience_ms`]).
 const LOST_MS: i64 = 2000;
+const MISSED: f32 = 2.5;
+const MOST_PATIENCE_MS: i64 = 30_000;
+/// The gaps between pictures that tell a steadily slow model (or keyframes far
+/// apart) from one interruption: the shortest of them counts.
+const GAPS: usize = 3;
 /// The scores kept for the median.
 const SCORES: usize = 10;
 /// The fewest values the median is taken over (missing ones are zeros).
@@ -103,6 +109,9 @@ pub struct Presence {
 pub struct Objects {
     next_id: u64,
     objects: Vec<Object>,
+    /// When the newest picture was, and the gaps before it.
+    last_ms: Option<i64>,
+    gaps: VecDeque<i64>,
 }
 
 impl Objects {
@@ -115,6 +124,15 @@ impl Objects {
         self.objects.is_empty()
     }
 
+    /// How long an object may go unseen: with a model that takes 4 seconds a
+    /// picture, two sightings in a row are further apart than [`LOST_MS`], and
+    /// nothing would ever be confirmed.
+    pub fn patience_ms(&self) -> i64 {
+        self.gaps.iter().min().map_or(LOST_MS, |gap| {
+            ((*gap as f32 * MISSED) as i64).clamp(LOST_MS, MOST_PATIENCE_MS)
+        })
+    }
+
     /// The objects seen on the newest picture.
     pub fn seen(&self) -> impl Iterator<Item = &Object> {
         self.objects.iter().filter(|object| object.seen_now)
@@ -123,6 +141,13 @@ impl Objects {
     /// Follow one analysed picture's detections (already kept by
     /// [`crate::detector::keep`]).
     pub fn observe(&mut self, detections: &[Detection], settings: &DetectSettings, now_ms: i64) {
+        if let Some(last) = self.last_ms.replace(now_ms) {
+            self.gaps.push_back(now_ms.saturating_sub(last));
+            if self.gaps.len() > GAPS {
+                self.gaps.pop_front();
+            }
+        }
+        let patience = self.patience_ms();
         for object in &mut self.objects {
             object.seen_now = false;
         }
@@ -138,7 +163,7 @@ impl Objects {
             }
         }
         self.objects
-            .retain(|object| now_ms.saturating_sub(object.seen_ms) <= LOST_MS);
+            .retain(|object| now_ms.saturating_sub(object.seen_ms) <= patience);
         let watched: Vec<&Zone> = settings.watched_zones().collect();
         let needs_events = watched.iter().any(|zone| zone.events);
         let needs_alerts = watched.iter().any(|zone| zone.alerts);
