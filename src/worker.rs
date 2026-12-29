@@ -697,8 +697,10 @@ impl Run {
     }
 
     /// Pause and go on at the camera's times. A pause ends what is open and
-    /// frees the decoder; its state is `Waiting`, never `Running`: NeuroWatch
-    /// then keeps all video of a camera that records only events.
+    /// frees the decoder. Its state is `Settling` (paused), never `Running`:
+    /// NeuroWatch then keeps all video of a camera that records only events.
+    /// Nor `Waiting`, which the apps read as about to draw: an opened camera
+    /// would hold its video back for it.
     fn follow_schedule(&mut self) {
         if self
             .schedule_checked
@@ -721,6 +723,7 @@ impl Run {
             self.detail = None;
         }
         if self.paused {
+            self.state = BindingState::Settling;
             self.detail = pause;
         }
     }
@@ -2183,7 +2186,7 @@ mod fallback_tests {
         let status = log().last().unwrap().clone();
         assert_eq!(status.0, method::STATUS);
         // Not `running`: NeuroWatch goes on keeping all of the camera's video.
-        assert_eq!(status.1, "waiting");
+        assert_eq!(status.1, "settling");
         assert_eq!(status.2, "Paused until 22:00");
         round(&mut run, || monday(13));
         assert_eq!(count(method::EVENT_END), 1);

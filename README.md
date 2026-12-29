@@ -504,7 +504,7 @@ the plugin runs on another computer than NeuroWatch, or NeuroWatch is set to ano
 Outside its times a camera's video is neither decoded nor analysed: an open event ends, and there
 are no new events, alerts or drawings. NeuroWatch goes on recording; a camera that keeps only
 events keeps all its video meanwhile, unless something else detects events on it. The plugin's
-status is then `waiting`, with the detail "Paused until 22:00". Without shared pictures, analysis
+status is then `settling` (paused), with the detail "Paused until 22:00". Without shared pictures, analysis
 starts again at the camera's first keyframe after the start time.
 
 ## Develop
