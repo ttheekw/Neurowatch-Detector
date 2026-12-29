@@ -165,7 +165,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
         // The order the settings form shows them in (JSON objects lose theirs).
         // What to detect and where come first; `x-nw-section` folds the rest away.
         "x-nw-order": ["classes", "alert_classes", "zones", "min_duration_sec", "cooldown_sec",
-                       "stationary_after_sec", "analysis_fps", "low_cpu", "motion_only", "device", "threads", "decoder"],
+                       "stationary_after_sec", "analysis_fps", "min_fps", "low_cpu", "motion_only", "device", "threads", "decoder"],
         "properties": {
             "classes": {
                 "type": "array", "x-nw-widget": "nw:classes", "uniqueItems": true,
@@ -247,6 +247,9 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
             "analysis_fps": {"type": "integer", "minimum": 1, "maximum": 10, "default": 2,
                              "title": "Pictures analysed per second", "x-nw-section": "Speed and hardware",
                              "description": "More catches quick visits and uses more processing. Two is enough for people walking past."},
+            "min_fps": {"type": "number", "minimum": 0, "maximum": 10, "default": 1,
+                        "title": "Warn below (pictures per second)", "x-nw-section": "Speed and hardware",
+                        "description": "The camera is shown as slow while fewer pictures than this are analysed, averaged over half a minute. 0.5 is one picture every two seconds; 0 never warns. Not used with keyframes only."},
             "low_cpu": {"type": "boolean", "default": false, "title": "Keyframes only (low CPU)", "x-nw-section": "Speed and hardware",
                         "description": "Looks at about one picture every one or two seconds. Uses far less processing, and can miss quick visits."},
             "motion_only": {"type": "boolean", "default": false, "title": "Detect when there is motion", "x-nw-section": "Speed and hardware",

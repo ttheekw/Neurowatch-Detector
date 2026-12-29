@@ -26,6 +26,7 @@ pub mod memory;
 pub mod models;
 mod motion;
 pub mod objects;
+pub mod rate;
 pub mod scaling;
 pub mod schedule;
 pub mod server;

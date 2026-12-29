@@ -258,6 +258,8 @@ pub struct DetectSettings {
     pub device: crate::engine::Device,
     /// CPU threads for one picture (0: as the plugin was started).
     pub threads: u8,
+    /// Fewer pictures a second than this are a warning (0: never).
+    pub min_fps: f32,
     /// Include and exclude zones. An object counts where it stands: the
     /// middle of its box's bottom edge.
     #[serde(deserialize_with = "deserialize_zones")]
@@ -287,6 +289,7 @@ impl Default for DetectSettings {
             decoder: crate::decoding::DecoderChoice::default(),
             device: crate::engine::Device::default(),
             threads: 0,
+            min_fps: 1.0,
             zones: vec![],
             schedule: crate::schedule::Schedule::default(),
         }
@@ -534,6 +537,12 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
     if usize::from(settings.threads) > crate::detector::MAX_THREADS {
         return Err("Processor threads must be 0–64".into());
     }
+    if !settings.min_fps.is_finite() || !(0.0..=10.0).contains(&settings.min_fps) {
+        return Err("The minimum must be 0–10 pictures a second".into());
+    }
+    if settings.min_fps > f32::from(settings.analysis_fps) {
+        return Err("The minimum can't be more than the pictures analysed per second".into());
+    }
     if let Some(raw) = value.get("zones") {
         let zones: Vec<Zone> =
             serde_json::from_value(raw.clone()).map_err(|_| "Invalid zones".to_owned())?;
@@ -718,6 +727,11 @@ mod tests {
         assert!(validate(&json!({"device": "directml"}), &classes()).is_ok());
         assert!(validate(&json!({"device": "abacus"}), &classes()).is_err());
         assert!(validate(&json!({"threads": 65}), &classes()).is_err());
+        assert_eq!(settings.min_fps, 1.0);
+        assert!(validate(&json!({"min_fps": 0.2}), &classes()).is_ok());
+        assert!(validate(&json!({"min_fps": 0, "analysis_fps": 1}), &classes()).is_ok());
+        assert!(validate(&json!({"min_fps": 3, "analysis_fps": 2}), &classes()).is_err());
+        assert!(validate(&json!({"min_fps": -1}), &classes()).is_err());
         assert!(validate(&json!({"threads": -1}), &classes()).is_err());
     }
 

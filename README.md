@@ -284,6 +284,7 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 | Ends after | 10 s | An object's event ends once it has not counted this long |
 | Stationary after | 10 s | An object that has not moved this long no longer starts or keeps an event (0: never) |
 | Pictures analysed per second | 2 | More catches quick visits and uses more processor |
+| Warn below (pictures per second) | 1 | The camera is shown as slow, with a warning, while fewer are analysed (averaged over half a minute). 0.5 is one picture every two seconds; 0 never warns |
 | Keyframes only (low CPU) | off | About one picture every one or two seconds |
 | Detect when there is motion | off | Saves processing on still pictures when there are no objects to follow |
 | Run detection on | Automatic | What runs the model for this camera: the CPU, an NVIDIA GPU (CUDA or TensorRT), Intel hardware (OpenVINO) or a graphics card on Windows (DirectML); see [Where the model runs](#where-the-model-runs). One that cannot be used leaves detection on the CPU, and the status says why |

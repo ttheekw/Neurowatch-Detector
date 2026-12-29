@@ -10,6 +10,7 @@ use crate::engine::{self, InferenceTimes};
 use crate::manifest::{OBJECTS, ZONES};
 use crate::motion::Motion;
 use crate::objects::Objects;
+use crate::rate::{self, RateWatch};
 use crate::scaling::{self, GpuScale, Scaler};
 use crate::schedule::{self, Moment};
 use crate::settings::DetectSettings;
@@ -67,6 +68,11 @@ fn analysis_width(models: &Detectors) -> usize {
 }
 /// How often the camera's times are compared with the clock.
 const SCHEDULE_EVERY: Duration = Duration::from_secs(1);
+/// How long after a change of decoder pictures already seen are passed over.
+const SOURCE_CHANGE: Duration = Duration::from_secs(5);
+/// What helps when a camera is analysed too seldom ([`RateWatch`]).
+const FASTER: &str =
+    "A smaller model, more processor threads or a graphics card makes detection faster.";
 /// A decoder that failed is rebuilt after this pause, from a keyframe.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// A hardware decoder with no picture to show for itself after this long has
@@ -616,6 +622,7 @@ struct Run {
     measured: u64,
     meter: Instant,
     fps: f32,
+    rate: RateWatch,
     reported: Instant,
     /// How long detection took on the last pictures, for the status.
     times: InferenceTimes,
@@ -625,6 +632,8 @@ struct Run {
     /// newest of those, in case none more recent comes.
     catch_up: Option<Instant>,
     passed_over: Option<AnalyzedPicture>,
+    /// When the pictures last began to come from another decoder.
+    changed_source: Option<Instant>,
     /// The capture time of the newest video given to the decoder.
     newest_ms: i64,
     /// The device they were taken on.
@@ -681,11 +690,13 @@ impl Run {
             measured: 0,
             meter: now,
             fps: 0.0,
+            rate: RateWatch::default(),
             reported: now - STATUS_EVERY,
             times: InferenceTimes::default(),
             took: Duration::ZERO,
             catch_up: None,
             passed_over: None,
+            changed_source: None,
             newest_ms: 0,
             timed_on: engine::Device::Cpu,
         }
@@ -782,7 +793,7 @@ impl Run {
             }
             Input::Decoded(ring) => {
                 if !self.settings.low_cpu {
-                    self.restart();
+                    self.change_source();
                     self.pictures.offer(ring);
                 }
             }
@@ -838,7 +849,7 @@ impl Run {
             Next::Picture(picture) => {
                 let layout = picture.layout;
                 if self.raw_layout != Some(layout) || self.decoder.is_none() {
-                    self.restart();
+                    self.change_source();
                     match Decoder::raw(
                         layout,
                         self.settings.analysis_fps,
@@ -866,7 +877,7 @@ impl Run {
                 }
             }
             Next::Fallback(units) => {
-                self.restart();
+                self.change_source();
                 for unit in units {
                     self.unit(&unit);
                 }
@@ -878,6 +889,27 @@ impl Run {
     /// A new decoder from the next keyframe, and a fresh detector: what
     /// follows may be a different moment or picture.
     fn restart(&mut self) {
+        self.stop_decoding();
+        self.changed_source = None;
+        self.reset_detection();
+    }
+
+    /// The same camera's pictures from another decoder: NeuroWatch's while
+    /// somebody watches, else this plugin's own. Time goes on, so objects and
+    /// their events do too, and what is drawn stays until the next result:
+    /// with a model that takes seconds, clearing it left the viewer with plain
+    /// video each time a view opened or closed. Boxes are always the newest
+    /// picture's own, so nothing old is drawn on a new picture.
+    fn change_source(&mut self) {
+        self.stop_decoding();
+        self.motion = Motion::default();
+        self.changed_source = Some(Instant::now());
+        if self.took >= SLOW {
+            self.catch_up = Some(Instant::now() + CATCH_UP);
+        }
+    }
+
+    fn stop_decoding(&mut self) {
         self.decoder = None;
         // A decoder on trial starts its trial again with the next one.
         self.decoder_trial = None;
@@ -889,7 +921,6 @@ impl Run {
         self.catch_up = None;
         self.passed_over = None;
         self.waiting_keyframe = true;
-        self.reset_detection();
     }
 
     fn reset_detection(&mut self) {
@@ -1122,6 +1153,9 @@ impl Run {
                     return;
                 }
             };
+            if self.seen_before(pulled.3) {
+                continue;
+            }
             if self.too_old(pulled.3) {
                 self.passed_over = Some(pulled);
                 continue;
@@ -1131,6 +1165,17 @@ impl Run {
                 return; // take the video that arrived meanwhile first
             }
         }
+    }
+
+    /// Whether the last decoder's pictures reached this moment already: a new
+    /// one starts from its keyframe, up to seconds back. For a moment only,
+    /// so a clock that really went back still starts a new timeline.
+    fn seen_before(&self, time_ms: Option<i64>) -> bool {
+        self.changed_source
+            .is_some_and(|at| at.elapsed() < SOURCE_CHANGE)
+            && time_ms
+                .zip(self.last_ms)
+                .is_some_and(|(at, last)| at <= last)
     }
 
     /// Whether a picture waited while a slow one was analysed and more recent
@@ -1156,6 +1201,7 @@ impl Run {
         self.picture_seq = seq;
         self.frames += 1;
         self.measured += 1;
+        self.rate.note(Instant::now());
         // Why the model is not on the accelerator asked for, whoever decodes.
         let engine_note = self.model.engine().fallback.map(|why| why.plainly());
         let decoding_notes = if self.raw_layout.is_none() {
@@ -1357,6 +1403,25 @@ impl Run {
         }
     }
 
+    /// The warning while this camera is analysed less often than its settings
+    /// ask at least.
+    fn too_slow(&mut self) -> Option<String> {
+        let now = Instant::now();
+        match self.state {
+            BindingState::Running if !self.settings.low_cpu => {
+                self.rate.warning(self.settings.min_fps, FASTER, now)
+            }
+            BindingState::Waiting => {
+                self.rate.idle(now);
+                None
+            }
+            _ => {
+                self.rate.reset();
+                None
+            }
+        }
+    }
+
     fn report(&mut self) {
         let elapsed = self.meter.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -1392,11 +1457,12 @@ impl Run {
                     )
                 })
         };
+        let slow = self.too_slow();
         let status = Status {
             bindings: vec![BindingStatus {
                 binding: self.binding,
                 state: self.state,
-                detail: self.detail.clone(),
+                detail: rate::with_notes(slow, self.detail.as_deref()),
                 fps: self.fps,
                 // No rate to hold to: only hosted plugins report a target.
                 target_fps: None,
@@ -1896,6 +1962,16 @@ mod fallback_tests {
     /// learned background drew where an object had been, 2026-11-23).
     #[test]
     fn after_a_restart_every_box_is_on_something_in_its_picture() {
+        boxes_stay_on_their_pictures_after(Run::restart);
+    }
+
+    /// The same while its objects are kept.
+    #[test]
+    fn after_a_change_of_source_every_box_is_on_something_in_its_picture() {
+        boxes_stay_on_their_pictures_after(Run::change_source);
+    }
+
+    fn boxes_stay_on_their_pictures_after(change: fn(&mut Run)) {
         let sent = Arc::new(Boxes(Default::default()));
         let settings = DetectSettings {
             classes: vec![crate::settings::ClassChoice::new("person", 50)],
@@ -1925,7 +2001,7 @@ mod fallback_tests {
             run.detected(at, Ok(person(0.1 + 0.02 * step as f32).1));
             at += 200;
         }
-        run.restart();
+        change(&mut run);
         let mut objects = std::collections::HashMap::new();
         for step in 0..8 {
             let (rect, found) = person(0.6 + 0.02 * step as f32);
@@ -2336,6 +2412,62 @@ mod fallback_tests {
             !run.too_old(Some(16_000)),
             "nothing newer came: this one then"
         );
+    }
+
+    /// Opening or closing a view of the camera gives this plugin its pictures
+    /// from another decoder. Nothing ends or is cleared by that (2026-12-30: the
+    /// drawings went each time, and with a slow model the view played plain
+    /// video for seconds).
+    #[test]
+    fn a_change_of_source_clears_nothing_and_goes_on_after_the_last_picture() {
+        let classes = crate::classes::ClassList::built_in().unwrap();
+        let settings = crate::settings::validate(&serde_json::json!({}), &classes).unwrap();
+        let sent = Arc::new(Said(Default::default()));
+        let mut run = Run::new(
+            1,
+            settings,
+            detector::as_started().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            sent.clone(),
+        );
+        run.last_ms = Some(20_000);
+        run.drawn = [true; 2];
+        run.took = Duration::from_secs(4);
+        run.change_source();
+        assert_eq!(
+            sent.0.lock().unwrap().len(),
+            0,
+            "nothing is cleared or ended"
+        );
+        assert_eq!(run.drawn, [true; 2]);
+        // The new decoder starts from its keyframe, seconds back.
+        assert!(run.seen_before(Some(12_000)));
+        assert!(run.seen_before(Some(20_000)));
+        assert!(!run.seen_before(Some(20_100)));
+        assert!(run.catch_up.is_some(), "and to a recent picture at once");
+        // Later, a clock that goes back is a new timeline.
+        run.changed_source = Some(Instant::now() - SOURCE_CHANGE);
+        assert!(!run.seen_before(Some(12_000)));
+        // A new stream still starts from nothing.
+        run.restart();
+        assert_eq!(run.drawn, [false; 2]);
+        assert_eq!(run.last_ms, None);
+    }
+
+    #[test]
+    fn a_camera_analysed_too_seldom_says_so_while_it_runs() {
+        let mut run = run();
+        run.state = BindingState::Running;
+        run.rate.note(Instant::now() - Duration::from_secs(31));
+        assert!(run.too_slow().unwrap().starts_with("Slow: 0"));
+        run.settings.low_cpu = true;
+        assert_eq!(run.too_slow(), None);
+        run.settings.low_cpu = false;
+        run.rate.note(Instant::now() - Duration::from_secs(31));
+        run.state = BindingState::Settling;
+        assert_eq!(run.too_slow(), None, "paused on purpose");
+        run.state = BindingState::Running;
+        assert_eq!(run.too_slow(), None, "and measured anew after it");
     }
 
     #[test]
