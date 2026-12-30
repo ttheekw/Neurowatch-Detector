@@ -752,3 +752,184 @@ fn one_interruption_does_not_make_a_quick_model_patient() {
     assert_eq!(objects.patience_ms(), LOST_MS);
     assert_eq!(objects.objects.len(), 0);
 }
+
+/// A car driving across the picture, `every_ms` between two pictures and
+/// `cross_ms` for the whole way: how many pictures show it, as how many
+/// objects, and whether it counted. At the edges only a part of it is seen.
+fn drive(s: &DetectSettings, every_ms: i64, cross_ms: i64, score: f32) -> (usize, u64, bool) {
+    let mut objects = Objects::new();
+    let (mut seen, mut counted) = (0, false);
+    for now in (every_ms / 3..=cross_ms).step_by(every_ms as usize) {
+        let left = now as f32 / cross_ms as f32 * 1.12 - 0.12;
+        let (from, to) = (left.max(0.0), (left + 0.12).min(1.0));
+        if to - from < 0.03 {
+            objects.observe(&[], s, now);
+            continue;
+        }
+        seen += 1;
+        let car = found(2, "car", score, [from, 0.5, to - from, 0.14]);
+        let kept = crate::detector::keep(vec![car], s);
+        objects.observe(&kept, s, now);
+        counted |= !objects.presence(s, now).is_empty();
+    }
+    (seen, objects.next_id, counted)
+}
+
+#[test]
+fn a_moving_car_is_one_object_however_slow_the_model() {
+    // 2026-12-30: looked for only near where it was, it was a new object on
+    // every picture from one a second on, always grey and never an event.
+    let s = settings(vec![]);
+    for every_ms in [200, 500, 1000, 2000, 4000] {
+        for cross_ms in [3000, 6000, 10_000, 20_000] {
+            let (seen, objects, counted) = drive(&s, every_ms, cross_ms, 0.9);
+            let what = format!("{every_ms} ms a picture, {cross_ms} ms to cross, seen {seen}");
+            assert!(objects <= 1, "{what}: {objects} objects");
+            assert_eq!(counted, seen >= 2, "{what}");
+        }
+    }
+}
+
+/// The ids of the objects on each picture, `every_ms` apart, by detection.
+fn ids(every_ms: i64, pictures: &[Vec<Detection>]) -> Vec<Vec<u64>> {
+    let s = settings(vec![]);
+    let mut objects = Objects::new();
+    let of = |objects: &Objects, detection: &Detection| {
+        let same = |object: &&Object| object.rect == detection.rect;
+        objects.seen().find(same).map_or(0, |object| object.id)
+    };
+    pictures
+        .iter()
+        .enumerate()
+        .map(|(i, detections)| {
+            objects.observe(detections, &s, i as i64 * every_ms);
+            detections.iter().map(|d| of(&objects, d)).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn two_cars_that_could_be_either_are_not_guessed() {
+    let (a, b) = (car_at(0.1, 0.9), car_at(0.7, 0.9));
+    // One car, then two far from it: which one is it?
+    let seen = ids(4000, &[vec![car_at(0.4, 0.9)], vec![a.clone(), b.clone()]]);
+    assert_eq!(seen, vec![vec![1], vec![2, 3]]);
+    // Two cars, then one.
+    let seen = ids(4000, &[vec![a, b], vec![car_at(0.4, 0.9)]]);
+    assert_eq!(seen, vec![vec![1, 2], vec![3]]);
+}
+
+#[test]
+fn a_car_that_left_is_not_the_next_one_that_comes() {
+    let seen = ids(
+        4000,
+        &[
+            vec![car_at(0.05, 0.9)],
+            vec![car_at(0.4, 0.9)],
+            vec![car_at(0.75, 0.9)],
+            // It should be past the right edge: this one came in on the left.
+            vec![car_at(0.05, 0.9)],
+        ],
+    );
+    assert_eq!(seen, vec![vec![1], vec![1], vec![1], vec![2]]);
+}
+
+#[test]
+fn cars_passing_each_other_keep_who_they_are() {
+    // At 2 s each is exactly where the other was.
+    let lanes = |i: usize| {
+        let way = 0.15 * i as f32;
+        vec![car_at(0.1 + way, 0.9), car_at(0.7 - way, 0.9)]
+    };
+    let pictures: Vec<_> = (0..5).map(lanes).collect();
+    let seen = ids(500, &pictures);
+    for (i, ids) in seen.iter().enumerate().filter(|(i, _)| *i != 2) {
+        assert_eq!(ids, &[1, 2], "picture {i}");
+    }
+}
+
+#[test]
+fn a_car_that_stops_or_brakes_is_still_itself() {
+    let at = |x: f32| vec![car_at(x, 0.9)];
+    assert_eq!(
+        ids(2000, &[at(0.0), at(0.3), at(0.5), at(0.5), at(0.5)]).concat(),
+        vec![1; 5]
+    );
+}
+
+#[test]
+fn a_parked_car_missed_once_is_not_the_one_driving_by() {
+    let parked = || car_at(0.1, 0.9);
+    let seen = ids(
+        4000,
+        &[
+            vec![parked()],
+            vec![parked()],
+            vec![car_at(0.6, 0.9)],
+            vec![parked()],
+        ],
+    );
+    assert_eq!(seen, vec![vec![1], vec![1], vec![2], vec![1]]);
+}
+
+#[test]
+fn a_far_box_of_another_size_or_kind_is_another_object() {
+    let small = found(2, "car", 0.9, [0.7, 0.2, 0.04, 0.03]);
+    let person = found(0, "person", 0.9, [0.6, 0.5, 0.2, 0.15]);
+    for other in [small, person] {
+        assert_eq!(
+            ids(4000, &[vec![car_at(0.1, 0.9)], vec![other]]),
+            vec![vec![1], vec![2]]
+        );
+    }
+}
+
+#[test]
+fn one_very_sure_sighting_counts_only_when_asked_for() {
+    let once = |s: &DetectSettings, score: f32| {
+        let mut objects = Objects::new();
+        run(&mut objects, s, 0, &[vec![car_at(0.4, score)]]).remove(0)
+    };
+    let mut s = settings(vec![]);
+    assert!(once(&s, 0.99).is_empty(), "off by default");
+    s.sure_at = 85;
+    assert!(once(&s, 0.84).is_empty());
+    let sure = once(&s, 0.86);
+    assert!(kinds(&sure) == ["car"] && sure[0].at_once);
+    // What a kind must reach is never lowered by it.
+    s.classes[1].confirm = 95;
+    assert!(once(&s, 0.9).is_empty() && !once(&s, 0.96).is_empty());
+}
+
+#[test]
+fn in_an_area_one_sure_sighting_stands_for_its_pictures_but_not_its_time() {
+    let mut gate = area("gate", 0.3, 0.8);
+    gate.frames = 3;
+    let once = |zone: &Zone, sure_at: u8, x: f32, score: f32| {
+        let mut s = settings(vec![zone.clone()]);
+        s.sure_at = sure_at;
+        let mut objects = Objects::new();
+        let presence = run(&mut objects, &s, 0, &[vec![car_at(x, score)]]);
+        presence[0]
+            .iter()
+            .flat_map(|p| p.zones.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(once(&gate, 0, 0.4, 0.9).is_empty());
+    assert_eq!(once(&gate, 85, 0.4, 0.9), ["gate"]);
+    assert!(once(&gate, 85, 0.0, 0.9).is_empty(), "outside it");
+    gate.loiter_sec = 5.0;
+    assert!(once(&gate, 85, 0.4, 0.9).is_empty(), "it must stay there");
+    gate.loiter_sec = 0.0;
+    gate.size_limits = vec![SizeLimit {
+        id: "car".into(),
+        min_size: 0.0,
+        max_size: 100.0,
+        confidence: 0,
+        confirm: 95,
+    }];
+    assert!(
+        once(&gate, 85, 0.4, 0.9).is_empty(),
+        "the area asks for more"
+    );
+}

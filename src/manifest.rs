@@ -1,7 +1,7 @@
 //! What this plugin tells NeuroWatch about itself.
 use crate::classes::{ClassList, CONFIDENCE_RANGE};
 use crate::engine::Device;
-use crate::settings::CONFIRM_RANGE;
+use crate::settings::{CONFIRM_RANGE, SURE_RANGE};
 use nw_analytics_protocol::{
     messages::{
         Codec, EventKindInfo, Manifest, MediaRequest, OverlayLayer, StreamChoice, VideoRequest,
@@ -165,7 +165,7 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
         // The order the settings form shows them in (JSON objects lose theirs).
         // What to detect and where come first; `x-nw-section` folds the rest away.
         "x-nw-order": ["classes", "alert_classes", "zones", "min_duration_sec", "cooldown_sec",
-                       "stationary_after_sec", "analysis_fps", "min_fps", "low_cpu", "motion_only", "device", "threads", "decoder"],
+                       "stationary_after_sec", "sure_at", "analysis_fps", "min_fps", "low_cpu", "motion_only", "device", "threads", "decoder"],
         "properties": {
             "classes": {
                 "type": "array", "x-nw-widget": "nw:classes", "uniqueItems": true,
@@ -243,6 +243,11 @@ fn config_schema(classes: &ClassList) -> serde_json::Value {
                 "type": "number", "minimum": 0, "maximum": 600, "default": 10,
                 "title": "Stationary after (seconds)", "x-nw-section": "Event timing",
                 "description": "Something that has not moved for this long, such as a parked car, stops counting until it moves again. A person loitering in a watched area keeps counting. 0: everything always counts."
+            },
+            "sure_at": {
+                "type": "integer", "minimum": 0, "maximum": SURE_RANGE.end(), "default": 0,
+                "title": "One sighting is enough at (%)", "x-nw-section": "Event timing",
+                "description": "For a slow model that may see a passing car only once: a single sighting this sure starts an event at once, without waiting for the minimum duration or an area's pictures in a row. 50 to 99, for example 85; lower gives more false events. 0: never, an event needs at least two sightings."
             },
             "analysis_fps": {"type": "integer", "minimum": 1, "maximum": 10, "default": 2,
                              "title": "Pictures analysed per second", "x-nw-section": "Speed and hardware",
@@ -433,9 +438,11 @@ mod tests {
             serde_json::json!(["person", "car"])
         );
         assert_eq!(props["stationary_after_sec"]["default"], 10);
+        assert_eq!(props["sure_at"]["default"], 0, "off unless chosen");
         // The form's defaults are what a binding gets when it leaves them out.
         let settings = crate::settings::validate(&serde_json::json!({}), &classes).unwrap();
         assert_eq!(settings.classes[0].confirm_at(), 70);
+        assert_eq!(settings.sure_at, 0);
         assert_eq!(settings.alert_classes, ["person", "car"]);
     }
 

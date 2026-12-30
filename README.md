@@ -280,9 +280,10 @@ Bind a camera in **Plugins** (NeuroWatch or the web portal), then set, per camer
 | Setting | Default | What it does |
 |---|---|---|
 | What to detect | Person, Car | Which of the model's classes to look for. Per class: **Confidence** (10–95%, starting at 50%: a single sighting below it is ignored), **Alert** (on for Person and Car: its events are alerts; off: detections, recorded and listed but never sending alerts) and, under **Fine-tune**, **Confirmed at** (*Automatic*: it follows Confidence, 70% at 50% or more, 42% at 30%, 28% at 20%; see below), smallest and largest box (% of the picture) and narrowest and widest box (width ÷ height). NeuroWatch versions that do not know this layout show the alerts as a list of their own, **Alerts for** |
-| Minimum duration | 1 s | An object counting for less is not reported |
+| Minimum duration | 1 s | An object counting for less is not reported. When pictures are further apart than this, one it counts on is enough |
 | Ends after | 10 s | An object's event ends once it has not counted this long |
 | Stationary after | 10 s | An object that has not moved this long no longer starts or keeps an event (0: never) |
+| One sighting is enough at | 0 (never) | 50–99%: a single sighting this sure starts an event at once, without *Minimum duration* or an area's *pictures in a row*. For a slow model that may see a passing car only once; it gives more false events. It never goes below *Confirmed at*, and an area's time and speed still apply |
 | Pictures analysed per second | 2 | More catches quick visits and uses more processor |
 | Warn below (pictures per second) | 1 | The camera is shown as slow, with a warning, while fewer are analysed (averaged over half a minute). 0.5 is one picture every two seconds; 0 never warns |
 | Keyframes only (low CPU) | off | About one picture every one or two seconds |
@@ -314,11 +315,16 @@ watched area over the driveway and an ignored area over a parking spot, choosing
 **Applies to** for the ignored area. People walking across that spot can still raise events.
 
 **How an object becomes an event.** Detect follows each object from picture to picture and
-decides on each:
+decides on each. It looks for an object where it was and, from its speed, where it should be by
+now, so that a car stays one object when a slow model sees it seconds later at the other side of
+the picture. After one sighting the speed is not known: then a box of about the same size and kind
+further away is taken for it, but only when there is one choice. With several cars it does not
+guess, and those start afresh.
 
 1. **Confirmed:** the middle of its recent scores (missing scores count as zero until there are
    three) has reached its class's *Confirmed at* (or the area's own; *Automatic* follows the confidence, so lowering one is enough). One lucky sighting does not start an event,
-   and one weak sighting does not end one.
+   and one weak sighting does not end one. With *One sighting is enough at* set, one very sure
+   sighting does.
 2. **In a watched area:** it has stood in the area for the area's *pictures in a row*, for its
    *time in the area*, at least at its *minimum speed*, the area applies to its class, and
    its confidence and box size are ones the area allows.
@@ -489,8 +495,10 @@ picture with four threads there instead of 3.5 s with one. Try `nw-detect --chec
 
 **A model that takes seconds for one picture** still works: drawings stay until the next result,
 objects are followed over the longer gaps, and each analysed picture is a recent one. But an object
-needs two sightings to count, so a car that crosses the picture between two of them starts no
-event. Choose a smaller model, more threads or a graphics card for those.
+needs two sightings to count, so a car seen on one picture only starts no event unless you set
+**One sighting is enough at** (for example 85%), and in a watched area **Pictures in a row** should
+be 1 or 2. A car that crosses between two pictures is not seen at all: choose a smaller model, more
+threads or a graphics card for those.
 `nw-detect --check --device cuda` loads the model where it would run, and prints the device, the
 time per picture and, if it fell back, why. Builds without the default `onnxruntime` feature
 (`cargo build --no-default-features`) run on the CPU only.

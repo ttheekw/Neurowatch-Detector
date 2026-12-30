@@ -68,6 +68,8 @@ pub struct Activity {
     min_duration_ms: i64,
     cooldown_ms: i64,
     candidate_gap_ms: i64,
+    /// The time between two pictures.
+    gap_ms: i64,
 }
 
 impl Activity {
@@ -78,6 +80,7 @@ impl Activity {
             min_duration_ms: (settings.min_duration_sec * 1000.0) as i64,
             cooldown_ms: (settings.cooldown_sec * 1000.0) as i64,
             candidate_gap_ms: CANDIDATE_GAP_MS,
+            gap_ms: 0,
         }
     }
 
@@ -85,6 +88,13 @@ impl Activity {
     /// ([`crate::objects::Objects::patience_ms`]).
     pub fn set_patience(&mut self, patience_ms: i64) {
         self.candidate_gap_ms = patience_ms.max(CANDIDATE_GAP_MS);
+    }
+
+    /// The time between two pictures ([`crate::objects::Objects::gap_ms`]).
+    /// Longer than the minimum duration, an object that counts has been there
+    /// longer than that: waiting for one more picture would lose a passing car.
+    pub fn set_gap(&mut self, gap_ms: Option<i64>) {
+        self.gap_ms = gap_ms.unwrap_or(0);
     }
 
     /// Whether there are no pending or open events.
@@ -107,7 +117,7 @@ impl Activity {
         for presence in present {
             let event = self.track_of(presence, present, &seen, now_ms);
             seen.insert(event);
-            let min_duration = self.min_duration_ms;
+            let (min_duration, gap) = (self.min_duration_ms, self.gap_ms);
             let Some(track) = self.tracks.get_mut(&event) else {
                 continue;
             };
@@ -125,7 +135,9 @@ impl Activity {
             track.zones.extend(presence.zones.iter().cloned());
             let upgraded = track.open && presence.alert && !track.alert;
             track.alert |= presence.alert;
-            if !track.open && now_ms.saturating_sub(track.first_seen_ms) >= min_duration {
+            let long_enough =
+                gap > min_duration || now_ms.saturating_sub(track.first_seen_ms) >= min_duration;
+            if !track.open && (long_enough || presence.at_once) {
                 track.open = true;
                 // The event's box is its object on the picture it started on
                 // (near its thumbnail's moment), not where it went later.
@@ -261,6 +273,7 @@ mod tests {
             rect: [x, 0.2, 0.1, 0.4],
             zones: vec![],
             alert,
+            at_once: false,
         }
     }
 
@@ -523,5 +536,32 @@ mod tests {
         activity.observe(&[person(0.6)], i64::MIN, None);
         activity.observe(&[person(0.6)], i64::MAX, None);
         activity.observe(&[], i64::MAX, None);
+    }
+
+    #[test]
+    fn pictures_further_apart_than_the_minimum_duration_need_no_other_one() {
+        // Default minimum: 1 s.
+        for (gap, starts) in [(None, 0), (Some(500), 0), (Some(1000), 0), (Some(4000), 1)] {
+            let mut activity = Activity::new(&DetectSettings::default());
+            activity.set_gap(gap);
+            let started = activity.observe(&[person(0.9)], 4000, Some(2));
+            let started = started.iter().filter(|a| matches!(a, Action::Start { .. }));
+            assert_eq!(started.count(), starts, "{gap:?}");
+        }
+    }
+
+    #[test]
+    fn one_sure_sighting_starts_its_event_at_once_and_only_one() {
+        let mut activity = Activity::new(&DetectSettings::default());
+        let sure = Presence {
+            at_once: true,
+            ..person(0.9)
+        };
+        let started = activity.observe(&[sure], 0, Some(1));
+        assert!(matches!(&started[0], Action::Start { .. }), "{started:?}");
+        // Seen again, less sure: the same event goes on.
+        let again = activity.observe(&[person(0.6)], 4000, Some(2));
+        assert!(!again.iter().any(|a| matches!(a, Action::Start { .. })));
+        assert_eq!(activity.open_of("person"), 1);
     }
 }

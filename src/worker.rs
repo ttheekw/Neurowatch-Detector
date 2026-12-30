@@ -1288,6 +1288,7 @@ impl Run {
                 let kept = detector::keep(found, &self.settings);
                 self.objects.observe(&kept, &self.settings, now_ms);
                 self.activity.set_patience(self.objects.patience_ms());
+                self.activity.set_gap(self.objects.gap_ms());
                 let present = self.objects.presence(&self.settings, now_ms);
                 let actions = self.activity.observe(&present, now_ms, self.picture_seq);
                 self.emit(actions);
@@ -2534,5 +2535,47 @@ mod fallback_tests {
         let starts = sent.0.lock().unwrap();
         let starts = starts.iter().filter(|m| m.0 == method::EVENT_START).count();
         assert_eq!(starts, 1);
+    }
+
+    /// Events started by a car seen at each of `at`, 4 s apart.
+    fn starts_of_a_car(settings: serde_json::Value, at: &[f32]) -> usize {
+        let classes = crate::classes::ClassList::built_in().unwrap();
+        let settings = crate::settings::validate(&settings, &classes).unwrap();
+        let sent = Arc::new(Said(Default::default()));
+        let mut run = Run::new(
+            1,
+            settings,
+            detector::as_started().unwrap(),
+            Arc::new(AtomicU64::new(0)),
+            sent.clone(),
+        );
+        for (step, x) in at.iter().enumerate() {
+            let car = detector::Detection {
+                class: 2,
+                id: "car".into(),
+                label: "Car".into(),
+                score: 0.9,
+                rect: [*x, 0.5, 0.12, 0.14],
+            };
+            run.detected(step as i64 * 4000, Ok(vec![car]));
+        }
+        run.detected(at.len() as i64 * 4000, Ok(vec![]));
+        let sent = sent.0.lock().unwrap();
+        sent.iter().filter(|m| m.0 == method::EVENT_START).count()
+    }
+
+    #[test]
+    fn a_slow_model_gives_a_passing_car_its_event() {
+        use serde_json::json;
+        assert_eq!(starts_of_a_car(json!({}), &[0.05, 0.45, 0.85]), 1);
+        assert_eq!(starts_of_a_car(json!({}), &[0.1, 0.7]), 1);
+        // Seen once: only when one very sure sighting is accepted.
+        assert_eq!(starts_of_a_car(json!({}), &[0.4]), 0);
+        assert_eq!(starts_of_a_car(json!({"sure_at": 85}), &[0.4]), 1);
+        assert_eq!(starts_of_a_car(json!({"sure_at": 95}), &[0.4]), 0);
+        assert_eq!(
+            starts_of_a_car(json!({"sure_at": 85}), &[0.05, 0.45, 0.85]),
+            1
+        );
     }
 }

@@ -3,7 +3,9 @@
 //!
 //! - **Confirmed:** the median of its recent scores (padded to three with
 //!   zeros) has reached its class's `confirm`. One lucky sighting does not
-//!   start an event, and one weak sighting does not end one.
+//!   start an event, and one weak sighting does not end one. With `sure_at`
+//!   set, a single sighting at least that sure confirms it too, and stands in
+//!   for an area's `frames`: a slow model may see a car only once.
 //! - **In a watched area:** where it stands (the middle of its box's bottom
 //!   edge) has been inside the area for the area's `frames` pictures in a row,
 //!   for at least its `loiter_sec`, at least at its `min_speed_kmh` (a
@@ -20,6 +22,10 @@
 //!   stationary object no longer starts or keeps an event, except in an area
 //!   with a loitering time: a person keeps it while still there, anything else
 //!   until that time has passed.
+//!
+//! An object is looked for where it was, and where it should be by its speed
+//! ([`Objects::match_detections`]): with seconds between two pictures a car is
+//! far from where it was.
 //!
 //! Pure: detections and times in, objects and the counting ones out.
 use crate::detector::Detection;
@@ -43,6 +49,19 @@ const MEDIAN_OF_AT_LEAST: usize = 3;
 /// (intersection over union), or their centres are close for their size.
 const SAME_OBJECT_IOU: f32 = 0.2;
 const SAME_OBJECT_DISTANCE: f32 = 0.6;
+/// How far from its first sighting an object may be a second later, in sizes of
+/// its box: about 50 km/h for a car seen from the side, a run for a person.
+const REACH: f32 = 3.0;
+/// Of the way it should have gone, how far it may be from where that ends:
+/// it brakes, turns or comes nearer.
+const REACH_OF_WAY: f32 = 0.5;
+/// Two boxes far apart may be one object when one side is at most this many
+/// times the other's (the other side may be cut by the picture's edge), and
+/// the areas at most [`SIMILAR_AREA`] times.
+const SIMILAR_SIDE: f32 = 1.5;
+const SIMILAR_AREA: f32 = 5.0;
+/// Its speed on the picture is taken over this long (or its last two sightings).
+const PATH_MS: i64 = 1000;
 /// It has moved when its centre left a circle of this share of its box's
 /// diagonal around where it stopped.
 const MOVED: f32 = 0.15;
@@ -74,6 +93,10 @@ pub struct Object {
     rest: ([f32; 2], i64),
     /// Where it stood, and when, for its speed.
     feet: VecDeque<(i64, [f32; 2])>,
+    /// Its centre lately, at least the last two: where it is going.
+    path: VecDeque<(i64, [f32; 2])>,
+    /// Its newest sighting was so sure that it needs no other.
+    at_once: bool,
     /// Per watched area, in the settings' order.
     areas: Vec<AreaState>,
 }
@@ -103,6 +126,8 @@ pub struct Presence {
     pub zones: Vec<String>,
     /// It makes its event an alert.
     pub alert: bool,
+    /// This one sighting is enough for its event.
+    pub at_once: bool,
 }
 
 #[derive(Debug, Default)]
@@ -128,9 +153,14 @@ impl Objects {
     /// picture, two sightings in a row are further apart than [`LOST_MS`], and
     /// nothing would ever be confirmed.
     pub fn patience_ms(&self) -> i64 {
-        self.gaps.iter().min().map_or(LOST_MS, |gap| {
-            ((*gap as f32 * MISSED) as i64).clamp(LOST_MS, MOST_PATIENCE_MS)
+        self.gap_ms().map_or(LOST_MS, |gap| {
+            ((gap as f32 * MISSED) as i64).clamp(LOST_MS, MOST_PATIENCE_MS)
         })
+    }
+
+    /// The time between two pictures lately; `None` before the second.
+    pub fn gap_ms(&self) -> Option<i64> {
+        self.gaps.iter().min().copied()
     }
 
     /// The objects seen on the newest picture.
@@ -151,7 +181,7 @@ impl Objects {
         for object in &mut self.objects {
             object.seen_now = false;
         }
-        let matched = self.match_detections(detections);
+        let matched = self.match_detections(detections, now_ms);
         for (index, detection) in detections.iter().enumerate() {
             match matched[index] {
                 Some(at) => self.objects[at].sighted(detection, now_ms),
@@ -202,6 +232,7 @@ impl Objects {
                         .alert_classes
                         .iter()
                         .any(|class| *class == *object.kind),
+                at_once: object.at_once,
             })
             .collect()
     }
@@ -212,31 +243,63 @@ impl Objects {
         object.counts(settings, &watched, now_ms)
     }
 
-    /// For each detection, the object it continues (`None`: a new object).
-    /// Greedy: the best overlapping pairs of the same class first.
-    fn match_detections(&self, detections: &[Detection]) -> Vec<Option<usize>> {
-        let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
-        for (d, detection) in detections.iter().enumerate() {
-            for (o, object) in self.objects.iter().enumerate() {
-                if object.kind != detection.id {
-                    continue;
-                }
-                let overlap = iou(&object.rect, &detection.rect);
-                let close = centre_distance(&object.rect, &detection.rect)
-                    / object.rect[2].max(object.rect[3]).max(1e-3);
-                if overlap >= SAME_OBJECT_IOU || close <= SAME_OBJECT_DISTANCE {
+    /// For each detection, the object it continues (`None`: a new object), of
+    /// the same class: the best overlapping pairs first, where the object
+    /// should be by now, then where it was (it stopped). What is left after
+    /// that is matched over a longer way, but only when there is one choice.
+    fn match_detections(&self, detections: &[Detection], now_ms: i64) -> Vec<Option<usize>> {
+        let mut matched = vec![None; detections.len()];
+        let mut taken = vec![false; self.objects.len()];
+        let expected: Vec<Option<[f32; 4]>> = self
+            .objects
+            .iter()
+            .map(|object| object.expected(now_ms))
+            .collect();
+        for by_speed in [true, false] {
+            let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+            for (o, object) in self.objects.iter().enumerate().filter(|(o, _)| !taken[*o]) {
+                let rect = match expected[o] {
+                    Some(rect) if by_speed => rect,
+                    _ => object.rect,
+                };
+                for (d, detection) in detections.iter().enumerate() {
+                    if matched[d].is_some()
+                        || object.kind != detection.id
+                        || !same_place(&rect, &detection.rect)
+                    {
+                        continue;
+                    }
+                    let close = centre_distance(&rect, &detection.rect) / size(&rect);
                     // Overlap first, then closeness.
-                    pairs.push((overlap + (1.0 - close.min(1.0)) * 0.01, d, o));
+                    let score = iou(&rect, &detection.rect) + (1.0 - close.min(1.0)) * 0.01;
+                    pairs.push((score, d, o));
+                }
+            }
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, d, o) in pairs {
+                if matched[d].is_none() && !taken[o] {
+                    matched[d] = Some(o);
+                    taken[o] = true;
                 }
             }
         }
-        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut matched = vec![None; detections.len()];
-        let mut taken = vec![false; self.objects.len()];
-        for (_, d, o) in pairs {
-            if matched[d].is_none() && !taken[o] {
-                matched[d] = Some(o);
-                taken[o] = true;
+        // Two choices either way: not guessed.
+        let mut far: Vec<(usize, usize)> = Vec::new();
+        for (o, object) in self.objects.iter().enumerate().filter(|(o, _)| !taken[*o]) {
+            for (d, detection) in detections.iter().enumerate() {
+                if matched[d].is_none()
+                    && object.kind == detection.id
+                    && similar(&object.rect, &detection.rect)
+                    && object.within_reach(expected[o], &detection.rect, now_ms)
+                {
+                    far.push((d, o));
+                }
+            }
+        }
+        for (d, o) in &far {
+            let choices = far.iter().filter(|(a, b)| a == d || b == o).count();
+            if choices == 1 {
+                matched[*d] = Some(*o);
             }
         }
         matched
@@ -261,6 +324,8 @@ impl Object {
             seen_ms: now_ms,
             rest: (centre(&detection.rect), now_ms),
             feet: VecDeque::new(),
+            path: VecDeque::new(),
+            at_once: false,
             areas: Vec::new(),
         };
         object.sighted(detection, now_ms);
@@ -286,9 +351,49 @@ impl Object {
             self.feet.pop_front();
         }
         let here = centre(&self.rect);
+        self.path.push_back((now_ms, here));
+        while self.path.len() > 2
+            && self
+                .path
+                .front()
+                .is_some_and(|(at, _)| now_ms.saturating_sub(*at) > PATH_MS)
+        {
+            self.path.pop_front();
+        }
         let diagonal = (self.rect[2].powi(2) + self.rect[3].powi(2)).sqrt();
         if distance(here, self.rest.0) > MOVED * diagonal {
             self.rest = (here, now_ms);
+        }
+    }
+
+    /// Its box where it should be at `now_ms`, going on as it did; `None`
+    /// after one sighting.
+    fn expected(&self, now_ms: i64) -> Option<[f32; 4]> {
+        let (first, last) = (self.path.front()?, self.path.back()?);
+        let took = last.0.saturating_sub(first.0);
+        if took <= 0 {
+            return None;
+        }
+        let share = now_ms.saturating_sub(last.0) as f32 / took as f32;
+        let mut rect = self.rect;
+        rect[0] += (last.1[0] - first.1[0]) * share;
+        rect[1] += (last.1[1] - first.1[1]) * share;
+        Some(rect)
+    }
+
+    /// Whether it may have come as far as `next` since it was seen: any way at
+    /// first, later only near where it was going.
+    fn within_reach(&self, expected: Option<[f32; 4]>, next: &[f32; 4], now_ms: i64) -> bool {
+        let size = size(&self.rect);
+        match expected {
+            Some(expected) => {
+                let way = centre_distance(&self.rect, &expected);
+                centre_distance(&expected, next) <= SAME_OBJECT_DISTANCE * size + REACH_OF_WAY * way
+            }
+            None => {
+                let seconds = now_ms.saturating_sub(self.seen_ms) as f32 / 1000.0;
+                centre_distance(&self.rect, next) <= REACH * seconds * size
+            }
         }
     }
 
@@ -297,7 +402,9 @@ impl Object {
         let choice = settings.class(&self.kind);
         let confirm = choice.map_or(crate::settings::DEFAULT_CONFIRM, ClassChoice::confirm_at);
         let typical = median(&self.scores);
-        self.confirmed |= typical >= f32::from(confirm) / 100.0;
+        self.at_once =
+            settings.sure_at > 0 && self.score >= f32::from(settings.sure_at.max(confirm)) / 100.0;
+        self.confirmed |= typical >= f32::from(confirm) / 100.0 || self.at_once;
         self.stationary = settings.stationary_after_sec > 0.0
             && now_ms.saturating_sub(self.rest.1)
                 >= (settings.stationary_after_sec * 1000.0) as i64;
@@ -323,15 +430,22 @@ impl Object {
             } else {
                 state.run = 0;
             }
-            state.confirmed |=
-                typical >= choice.map_or(1.0, |choice| f32::from(zone.confirm(choice)) / 100.0);
+            let needed = choice.map_or(1.0, |choice| f32::from(zone.confirm(choice)) / 100.0);
+            let at_once = settings.sure_at > 0
+                && self.score >= (f32::from(settings.sure_at) / 100.0).max(needed);
+            state.confirmed |= typical >= needed || at_once;
             let long_enough =
                 now_ms.saturating_sub(state.since_ms) >= (zone.loiter_sec * 1000.0) as i64;
             let fast_enough = zone.min_speed_kmh <= 0.0
                 || speed_kmh(zone, &self.feet).is_none_or(|kmh| kmh >= zone.min_speed_kmh);
             state.counts = sure
                 && state.confirmed
-                && state.run >= u32::from(zone.frames.max(1))
+                && state.run
+                    >= if at_once {
+                        1
+                    } else {
+                        u32::from(zone.frames.max(1))
+                    }
                 && long_enough
                 && fast_enough;
             if state.counts {
@@ -459,6 +573,18 @@ fn homography(from: &[[f32; 2]], to: &[[f32; 2]; 4]) -> Option<[f32; 8]> {
     Some(h)
 }
 
+/// The longer side of a box, never 0.
+fn size(rect: &[f32; 4]) -> f32 {
+    rect[2].max(rect[3]).max(1e-3)
+}
+
+/// Whether two boxes far apart may be the same object by their sizes.
+fn similar(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    let times = |a: f32, b: f32| a.max(b) / a.min(b).max(1e-6);
+    let (wide, high) = (times(a[2], b[2]), times(a[3], b[3]));
+    wide.min(high) <= SIMILAR_SIDE && wide * high <= SIMILAR_AREA
+}
+
 fn centre(rect: &[f32; 4]) -> [f32; 2] {
     [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0]
 }
@@ -471,7 +597,7 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 /// test, also used to give a lost object found again its open event).
 pub(crate) fn same_place(last: &[f32; 4], next: &[f32; 4]) -> bool {
     iou(last, next) >= SAME_OBJECT_IOU
-        || centre_distance(last, next) / last[2].max(last[3]).max(1e-3) <= SAME_OBJECT_DISTANCE
+        || centre_distance(last, next) / size(last) <= SAME_OBJECT_DISTANCE
 }
 
 fn centre_distance(a: &[f32; 4], b: &[f32; 4]) -> f32 {

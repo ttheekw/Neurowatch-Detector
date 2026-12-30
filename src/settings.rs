@@ -168,6 +168,7 @@ pub struct ClassChoice {
 /// The most an automatic `confirm` asks for: what the default confidence gets.
 pub const DEFAULT_CONFIRM: u8 = 70;
 pub const CONFIRM_RANGE: std::ops::RangeInclusive<u8> = 10..=99;
+pub const SURE_RANGE: std::ops::RangeInclusive<u8> = 50..=99;
 pub const MAX_RATIO: f32 = 20.0;
 
 /// The automatic `confirm` of a confidence: 70 at the default 50 and above it,
@@ -270,6 +271,9 @@ pub struct DetectSettings {
     /// An object that has not moved for this long is stationary: it no longer
     /// starts or keeps an event (0: never).
     pub stationary_after_sec: f32,
+    /// One sighting at least this sure (percent) counts at once, without the
+    /// others an event otherwise waits for (0: never).
+    pub sure_at: u8,
     /// When it runs: always, or at chosen times of the week.
     #[serde(flatten)]
     pub schedule: crate::schedule::Schedule,
@@ -281,6 +285,7 @@ impl Default for DetectSettings {
             classes: vec![],
             alert_classes: vec!["person".into(), "car".into()],
             stationary_after_sec: 10.0,
+            sure_at: 0,
             min_duration_sec: 1.0,
             cooldown_sec: 10.0,
             analysis_fps: 2,
@@ -526,6 +531,9 @@ pub fn validate(value: &serde_json::Value, classes: &ClassList) -> Result<Detect
     {
         return Err("Stationary after must be 0–600 seconds".into());
     }
+    if settings.sure_at != 0 && !SURE_RANGE.contains(&settings.sure_at) {
+        return Err("One sighting is enough at 50–99%, or 0 for never".into());
+    }
     if !(1..=10).contains(&settings.analysis_fps)
         || !settings.cooldown_sec.is_finite()
         || !(0.0..=600.0).contains(&settings.cooldown_sec)
@@ -732,6 +740,10 @@ mod tests {
         assert!(validate(&json!({"min_fps": 0, "analysis_fps": 1}), &classes()).is_ok());
         assert!(validate(&json!({"min_fps": 3, "analysis_fps": 2}), &classes()).is_err());
         assert!(validate(&json!({"min_fps": -1}), &classes()).is_err());
+        for (sure_at, allowed) in [(0, true), (50, true), (99, true), (49, false), (100, false)] {
+            let read = validate(&json!({"sure_at": sure_at}), &classes());
+            assert_eq!(read.is_ok(), allowed, "{sure_at}");
+        }
         assert!(validate(&json!({"threads": -1}), &classes()).is_err());
     }
 
