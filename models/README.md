@@ -37,7 +37,7 @@ Other YOLOX exports from the same release (all trained on the same 80 COCO
 classes, so they can use a copy of `yolox_nano.json`) work with `--model PATH`,
 for more accuracy at more processing:
 
-| File | SHA-256 | Measured on the development PC (CPU, one 640×360 picture) |
+| File | SHA-256 | Measured on a laptop CPU, one 640×360 picture |
 |---|---|---|
 | `yolox_tiny.onnx` (416×416) | `427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7` | about 130 ms, against about 40 ms for Nano |
 | `yolox_s.onnx` (640×640) | (not checked here) | |

@@ -405,7 +405,7 @@ choosing both gives an event from each.
 
 `--model PATH` is different: it replaces the built-in model.
 
-**Speed.** On the development PC (a laptop CPU) one picture takes about 40 ms with the built-in
+**Speed.** On a laptop CPU one picture takes about 40 ms with the built-in
 YOLOX-Nano, so two pictures a second per camera use under a tenth of one core. This is a single
 measurement, not a benchmark: run `nw-detect --check` to time it on your machine.
 `--model PATH` loads a larger YOLOX export, such as YOLOX-Tiny, for better accuracy on small
