@@ -546,46 +546,14 @@ NW_DETECT_TEST_PICTURE=/path/to/person.jpg cargo test --test daemon a_person
 cargo run --release --example detect_image -- /path/to/picture.jpg
 ```
 
-## Releasing
+## Build the packages
 
-1. Set the new version in `Cargo.toml` and run `cargo build` (updates `Cargo.lock`).
-2. Pin `neurowatch.ref` to a public NeuroWatch commit containing the GStreamer build
-   (`scripts/build_release_gstreamer.sh`) and, for the signature check below, the release
-   verifier (`crates/nw-release-verify`). Analytics libraries come from this repo's `vendor/`.
-3. Push, wait for CI, then tag: `git tag v0.2.0 && git push origin v0.2.0`.
-
-Pushing `main` or opening a pull request runs source checks and tests. Downloadable executables,
-installers and Linux packages are built and published **only when a version tag is pushed**
-(for example, `v0.2.0`). Normal branch pushes do not produce downloadable packages.
-
-To try the packaging without releasing, run the workflow by hand: **Actions → Release → Run
-workflow**, choose the branch and, if you like, enter a version such as `v0.2.0-rc.1` (left
-empty, it is the one in `Cargo.toml`). It builds and checks every package exactly as a tag
-does and publishes nothing: the packages stay on the run's page as artifacts.
-
-The [Release workflow](.github/workflows/release.yml) builds the Windows installer/ZIP and Linux
-packages (x86_64 and arm64), installs each one in clean Ubuntu, Debian, Fedora and Arch
-containers, runs `--check`, serves with an access code, and only then publishes the GitHub
-Release with a signed `SHA256SUMS` ([Check a download](#check-a-download)) and the version-free
-names the download table links to. Before publishing, it checks that signature with NeuroWatch's
-own verifier (`crates/nw-release-verify` at the commit in `neurowatch.ref`), the check one-click
-setup makes, so a change in cosign or its bundle format stops the release instead of users'
-installs. If `neurowatch.ref` is moved to a NeuroWatch commit without that crate (an older
-one), the check is skipped with a notice on the run's page. It is skipped the same way for a
-pre-release: one-click setup installs only stable releases, so the verifier accepts only
-`vMAJOR.MINOR.PATCH` tags. A manual run signs nothing, so
-it doesn't make this check. A tag with a suffix (`v0.2.0-rc.1`) is published as a
-pre-release. The containers are pulled by digest (the `digest` beside each image in the
-workflow): refresh a tag and its digest together. The pinned NeuroWatch revision is public;
-no cross-repository token is required.
-
-The [Windows workflow](.github/workflows/windows.yml) is called only by the release workflow
-(a tag or a manual run). It checks installer startup at the default local pipe, the sign-in shortcut, identity preservation
-on upgrade, and shutdown/shortcut removal on uninstall. Linux native packages include the
-automatically enabled user service; package smoke tests also check the default local socket.
-
-Locally: `scripts/package_linux.sh --version v0.2.0 --arch x86_64 --format portable,deb`
+On Linux: `scripts/package_linux.sh --version v0.2.0 --arch x86_64 --format portable,deb`
 (builds NeuroWatch's GStreamer once into `build/gstreamer-sdk`; use a sibling checkout at the
 commit in `neurowatch.ref`, or set `NEUROWATCH_DIR`), and on Windows, from an MSVC
 developer shell with GStreamer's MSVC packages and Inno Setup 6,
 `scripts/package_windows.ps1 -Version v0.2.0` (use `-InnoSetupCompiler` for a custom compiler path).
+
+The [release workflow](.github/workflows/release.yml) builds the published ones: the Windows installer
+and ZIP, and the Linux packages for x86_64 and arm64. It installs each in clean containers or on a clean
+Windows runner, and publishes them with a signed `SHA256SUMS` ([Check a download](#check-a-download)).
