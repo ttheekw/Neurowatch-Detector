@@ -182,9 +182,78 @@ jobs:
           docker run --rm -v "$PWD:/work:ro" "$IMAGE" \
             bash /work/scripts/smoke_linux_package.sh "$FORMAT"
 
+  # The container image, from the release .deb, on native runners. Checked here
+  # on every run; a pushed tag uploads it per architecture to GHCR, and
+  # publish-docker joins the two once the GitHub Release is out.
+  docker:
+    name: Docker (${{ matrix.arch }})
+    needs: [version, package-linux]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - {arch: x86_64, platform: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, platform: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/release
+      # The build sees two files: the Dockerfile and the package.
+      - name: Build the image
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/image"
+          mkdir "$context"
+          cp docker/Dockerfile "$context/"
+          cp dist/release/nw-detect_*_${{ matrix.platform }}.deb "$context/nw-detect.deb"
+          docker build --pull --tag nw-detect-ci \
+            --label "org.opencontainers.image.version=${RELEASE_TAG#v}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" "$context"
+      - name: Check what is in the image
+        run: python3 scripts/check_image.py nw-detect-ci
+      - name: Start it as users do
+        run: |
+          set -euo pipefail
+          locked=(--network none --cap-drop ALL --security-opt no-new-privileges)
+          docker run --rm "${locked[@]}" nw-detect-ci --check
+          docker run -d --name nw-detect "${locked[@]}" --health-interval 2s nw-detect-ci
+          for _ in $(seq 30); do
+            state="$(docker inspect --format '{{.State.Health.Status}}' nw-detect)"
+            [[ "$state" == healthy ]] && break
+            sleep 1
+          done
+          docker logs nw-detect
+          docker rm -f nw-detect
+          [[ "$state" == healthy ]]
+      - name: Push the image for this architecture
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          target="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/neurowatch-detect:${RELEASE_TAG#v}-${{ matrix.platform }}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag nw-detect-ci "$target"
+          # GHCR now and then refuses a layer it just said exists: try again.
+          for attempt in 1 2 3 4; do
+            docker push "$target" && exit 0
+            [[ "$attempt" -lt 4 ]] && sleep $((attempt * 20))
+          done
+          exit 1
+
   publish:
     name: Publish GitHub Release
-    needs: [version, package-linux, package-windows, install-linux]
+    needs: [version, package-linux, package-windows, install-linux, docker]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -300,3 +369,57 @@ jobs:
             --generate-notes \
             "${prerelease[@]}" \
             dist/release/*
+
+  # :<version> for every release; only a stable one moves :latest. The same
+  # image is copied to Docker Hub when the repository variable
+  # DOCKERHUB_USERNAME and the secret DOCKERHUB_TOKEN are set.
+  publish-docker:
+    name: Publish the Docker image
+    needs: [version, docker, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    steps:
+      - name: Publish and check the tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/neurowatch-detect"
+          tags=("$version")
+          [[ "$version" == *-* ]] || tags+=(latest)
+          # An empty config, so a login cannot hide a private image.
+          anonymous="$(mktemp -d)"
+          public() {
+            docker --config "$anonymous" manifest inspect "$1" >/dev/null || {
+              echo "::error::$1 cannot be pulled without a login. Make it public, then rerun this job."
+              exit 1
+            }
+          }
+          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create --tag "$image:$tag" \
+              "$image:$version-amd64" "$image:$version-arm64"
+          done
+          if [[ -z "$DOCKERHUB_USERNAME" ]]; then
+            echo "::notice::DOCKERHUB_USERNAME is not set: not copied to Docker Hub."
+            for tag in "${tags[@]}"; do public "$image:$tag"; done
+            exit 0
+          fi
+          [[ -n "$DOCKERHUB_TOKEN" ]] || { echo "::error::The DOCKERHUB_TOKEN secret is not set."; exit 1; }
+          mirror="docker.io/$DOCKERHUB_USERNAME/neurowatch-detect"
+          echo "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create --tag "$mirror:$tag" "$image:$tag"
+            [[ "$(digest "$image:$tag")" == "$(digest "$mirror:$tag")" ]] || {
+              echo "::error::$mirror:$tag is not the image published as $image:$tag."; exit 1;
+            }
+          done
+          for tag in "${tags[@]}"; do public "$mirror:$tag"; public "$image:$tag"; done

@@ -51,6 +51,26 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for name in ("package-linux", "package-windows", "install-linux"):
             self.assertNotIn("\n    if:", job(name), name)
 
+    def test_the_image_is_checked_before_it_is_uploaded(self):
+        docker = job("docker")
+        order = [docker.index(f"- name: {name}") for name in (
+            "Build the image", "Check what is in the image", "Start it as users do",
+            "Push the image for this architecture")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')",
+                      step(docker, "Push the image for this architecture"))
+        # The build sees the Dockerfile and the package, never the checkout.
+        build = step(docker, "Build the image")
+        self.assertEqual(build.count("cp "), 2)
+        self.assertIn('"$context"\n', build)
+        # The release waits for the check; the public tags wait for the release.
+        self.assertIn("install-linux, docker]", job("publish"))
+        self.assertIn("needs: [version, docker, publish]", job("publish-docker"))
+        dockerfile = (WORKFLOWS.parents[1] / "docker/Dockerfile").read_text()
+        self.assertNotRegex(dockerfile, r"(?m)^(COPY|ADD) ")
+        self.assertRegex(dockerfile, r"(?m)^FROM ubuntu:24\.04@sha256:[0-9a-f]{64}$")
+        self.assertRegex(dockerfile, r"(?m)^USER 1000:1000$")
+
     def test_only_the_publishing_job_may_write_or_sign(self):
         self.assertIn("\npermissions:\n  contents: read\n", RELEASE)
         for name in ("version", "package-linux", "package-windows", "install-linux"):
